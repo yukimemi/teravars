@@ -10,14 +10,22 @@ use toml_parser::Source as TomlSource;
 use toml_parser::lexer::TokenKind;
 
 use super::SourceId;
+use super::policy::{MergePolicy, RenderMode, VarsScope};
 use crate::comments::tera_tag_end;
 use crate::{Error, Result};
 
-/// Opt-in runtime-only root variable names for [`super::load_merged_with`].
+/// Opt-in policies for [`super::load_merged_with`]; defaults preserve the
+/// original cumulative, per-source, deep-merge behavior.
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
     names: HashSet<String>,
     prefixes: Vec<String>,
+    functions: HashSet<String>,
+    merge_policies: HashMap<String, MergePolicy>,
+    default_merge_policy: MergePolicy,
+    vars_scope: VarsScope,
+    render_mode: RenderMode,
+    recover: bool,
 }
 
 impl LoadOptions {
@@ -37,12 +45,217 @@ impl LoadOptions {
         self
     }
 
+    /// Preserve whole values containing calls to this launch-time function
+    /// (e.g. `now`) in [`RenderMode::MergeBeforeRender`].
+    pub fn defer_function(mut self, name: impl Into<String>) -> Self {
+        self.functions.insert(name.into());
+        self
+    }
+
+    /// Override the merge policy for one root key.
+    pub fn merge_policy(mut self, key: impl Into<String>, policy: MergePolicy) -> Self {
+        self.merge_policies.insert(key.into(), policy);
+        self
+    }
+
+    /// Set the merge policy for every root key not explicitly configured.
+    pub fn default_merge_policy(mut self, policy: MergePolicy) -> Self {
+        self.default_merge_policy = policy;
+        self
+    }
+
+    pub fn with_vars_scope(mut self, scope: VarsScope) -> Self {
+        self.vars_scope = scope;
+        self
+    }
+
+    pub fn with_render_mode(mut self, mode: RenderMode) -> Self {
+        self.render_mode = mode;
+        self
+    }
+
+    /// Continue with other sources after recording a failed source in the
+    /// load report.
+    pub fn recover_errors(mut self, recover: bool) -> Self {
+        self.recover = recover;
+        self
+    }
+
+    pub(super) fn vars_scope(&self) -> VarsScope {
+        self.vars_scope
+    }
+
+    pub(super) fn render_mode(&self) -> RenderMode {
+        self.render_mode
+    }
+
+    pub(super) fn recover(&self) -> bool {
+        self.recover
+    }
+
+    fn policy(&self, key: &str) -> MergePolicy {
+        self.merge_policies
+            .get(key)
+            .copied()
+            .unwrap_or(self.default_merge_policy)
+    }
+
+    pub(super) fn merge_tables(&self, base: &mut Table, overlay: Table) {
+        if self.merge_policies.is_empty() && self.default_merge_policy == MergePolicy::DeepRecursive
+        {
+            super::deep_merge(base, overlay);
+            return;
+        }
+        for (key, value) in overlay {
+            let merged = self.policy(&key).merge(base.remove(&key), value);
+            base.insert(key, merged);
+        }
+    }
+
+    pub(super) fn merge_vars(&self, base: &mut Table, overlay: Table) {
+        self.policy("vars").merge_vars(base, overlay);
+    }
+
+    /// Identify launch-time expressions without asking Tera 2 to parse
+    /// expressions that may belong to a different Tera version.
+    pub(super) fn runtime_template(&self, text: &str) -> bool {
+        if self.names.is_empty() && self.prefixes.is_empty() && self.functions.is_empty() {
+            return false;
+        }
+        let mut pos = 0;
+        while let Some(offset) = text[pos..].find('{') {
+            let start = pos + offset;
+            let tail = &text[start..];
+            let close: &[u8] = if tail.starts_with("{{") {
+                b"}}"
+            } else if tail.starts_with("{%") {
+                b"%}"
+            } else if let Some(comment) = tail.strip_prefix("{#") {
+                let Some(end) = comment.find("#}") else {
+                    break;
+                };
+                pos = start + 4 + end;
+                continue;
+            } else {
+                pos = start + 1;
+                continue;
+            };
+            let Some(end) = tera_tag_end(&tail[2..], close) else {
+                break;
+            };
+            pos = start + 2 + end;
+            let body = expression_body(&text[start + 2..pos - 2]);
+            let words = tokens(body);
+            let expr = if close == b"%}" {
+                match words.first().copied() {
+                    Some("raw") => {
+                        (_, pos) = super::include::raw_block_end(text, pos);
+                        continue;
+                    }
+                    Some("for") => words
+                        .iter()
+                        .position(|w| *w == "in")
+                        .map_or(&[][..], |i| &words[i + 1..]),
+                    Some("set" | "set_global") => words.get(3..).unwrap_or_default(),
+                    _ => words.get(1..).unwrap_or_default(),
+                }
+            } else {
+                &words
+            };
+            if references(expr).iter().any(|name| self.matches(name))
+                || expr.windows(2).enumerate().any(|(i, pair)| {
+                    pair[1] == "("
+                        && self.functions.contains(pair[0])
+                        && !matches!(
+                            i.checked_sub(1).and_then(|j| expr.get(j)),
+                            Some(&("." | "|" | "::"))
+                        )
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn render_values(
+        &self,
+        config: &mut Table,
+        engine: &mut crate::Engine,
+        extra_ctx: &tera::Context,
+    ) -> Result<Table> {
+        let raw = config.get("vars").and_then(Value::as_table);
+        let mut ctx = extra_ctx.clone();
+        let mut resolved = raw.cloned().unwrap_or_default();
+        ctx.insert("vars", &resolved);
+        // Consumer-compatible configuration rendering uses the final raw
+        // bindings. The separate returned vars table is resolved best-effort.
+        for (key, value) in config {
+            if key != "vars" {
+                self.render_value(value, engine, &ctx);
+            }
+        }
+        let raw = resolved.clone();
+        if crate::vars::resolve_with_renderer(
+            &mut resolved,
+            extra_ctx,
+            crate::vars::DEFAULT_MAX_RESOLVE_ITERATIONS,
+            |s, ctx, _| {
+                Ok(self
+                    .render_string(s, engine, ctx)
+                    .unwrap_or_else(|| s.to_owned()))
+            },
+        )
+        .is_err()
+        {
+            return Ok(raw);
+        }
+        Ok(resolved)
+    }
+
+    fn render_value(&self, value: &mut Value, engine: &mut crate::Engine, ctx: &tera::Context) {
+        match value {
+            Value::String(s) => {
+                if let Some(rendered) = self.render_string(s, engine, ctx) {
+                    *s = rendered;
+                }
+            }
+            Value::Table(table) => {
+                for (_, value) in table {
+                    self.render_value(value, engine, ctx);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.render_value(item, engine, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_string(
+        &self,
+        s: &str,
+        engine: &mut crate::Engine,
+        ctx: &tera::Context,
+    ) -> Option<String> {
+        if !(s.contains("{{") || s.contains("{%") || s.contains("{#")) || self.runtime_template(s) {
+            return None;
+        }
+        let rendered = engine.render(s, ctx).ok()?;
+        // Do not partially expand a mixed value whose runtime dependency
+        // arrived indirectly through a variable.
+        (!self.runtime_template(&rendered)).then_some(rendered)
+    }
+
     fn validate(&self) -> Result<()> {
         for (kind, value) in self
             .names
             .iter()
             .map(|n| ("name", n))
             .chain(self.prefixes.iter().map(|p| ("prefix", p)))
+            .chain(self.functions.iter().map(|f| ("function", f)))
         {
             if !ident(value)
                 || !value
@@ -53,6 +266,11 @@ impl LoadOptions {
                     "invalid deferred variable {kind} `{value}`: expected [A-Za-z_][A-Za-z0-9_]*"
                 )));
             }
+        }
+        if !self.functions.is_empty() && self.render_mode != RenderMode::MergeBeforeRender {
+            return Err(Error::Extract(
+                "deferred functions require MergeBeforeRender mode".into(),
+            ));
         }
         Ok(())
     }
@@ -708,6 +926,26 @@ impl<'a> Deferred<'a> {
         rendered: String,
         emitted_prefix: Option<&str>,
     ) -> Result<String> {
+        self.restore_rendered_impl(rendered, emitted_prefix, false)
+    }
+
+    /// Restore markers for displaying invalid TOML. Decode and re-encode
+    /// each valid string token where possible, without allowing an unrelated
+    /// malformed string or absent closing quote to hide the rendered text.
+    pub(super) fn restore_invalid_rendered(
+        &self,
+        rendered: String,
+        emitted_prefix: Option<&str>,
+    ) -> Result<String> {
+        self.restore_rendered_impl(rendered, emitted_prefix, true)
+    }
+
+    fn restore_rendered_impl(
+        &self,
+        rendered: String,
+        emitted_prefix: Option<&str>,
+        invalid: bool,
+    ) -> Result<String> {
         if !self.active() {
             return Ok(rendered);
         }
@@ -740,12 +978,20 @@ impl<'a> Deferred<'a> {
                 continue;
             }
 
-            let decoded = ValueDeserializer::parse(raw_token)
-                .and_then(String::deserialize)
-                .map_err(|e| Error::Render(format!("failed to decode rendered string: {e}")))?;
-            let restored = self.restore_markers(&decoded, emitted_prefix)?;
-            let orig_newlines = raw_token.bytes().filter(|&b| b == b'\n').count();
-            let reencoded = encode_toml_string(kind, raw_token, &restored, orig_newlines);
+            let reencoded = match ValueDeserializer::parse(raw_token).and_then(String::deserialize)
+            {
+                Ok(decoded) => {
+                    let restored = self.restore_markers(&decoded, emitted_prefix)?;
+                    let orig_newlines = raw_token.bytes().filter(|&b| b == b'\n').count();
+                    encode_toml_string(kind, raw_token, &restored, orig_newlines)
+                }
+                Err(_) if invalid => self.restore_markers(raw_token, emitted_prefix)?,
+                Err(e) => {
+                    return Err(Error::Render(format!(
+                        "failed to decode rendered string: {e}"
+                    )));
+                }
+            };
 
             out.push_str(&rendered[last_pos..start]);
             out.push_str(&reencoded);
@@ -753,6 +999,11 @@ impl<'a> Deferred<'a> {
         }
 
         out.push_str(&rendered[last_pos..]);
+        if invalid {
+            // A malformed document can leave markers outside recognized
+            // string tokens. Restore them literally for display as well.
+            return self.restore_markers(&out, emitted_prefix);
+        }
         Ok(out)
     }
 
@@ -1083,7 +1334,7 @@ impl TomlQuote {
 }
 
 // Preserve array offsets and table merge rules, without trusting inherited strings.
-pub(super) fn classified_vars(inherited: &Table, extracted: Table) -> Table {
+pub(super) fn classified_vars(inherited: &Table, extracted: Table, options: &LoadOptions) -> Table {
     fn forget(value: &mut Value) {
         match value {
             Value::String(_) => *value = Value::Boolean(false),
@@ -1094,7 +1345,7 @@ pub(super) fn classified_vars(inherited: &Table, extracted: Table) -> Table {
     }
     let mut classified = inherited.clone();
     classified.iter_mut().for_each(|(_, value)| forget(value));
-    super::deep_merge(&mut classified, extracted);
+    options.merge_vars(&mut classified, extracted);
     classified
 }
 

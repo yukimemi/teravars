@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::iter::Peekable;
+use std::ops::Range;
 
 use serde::Deserialize;
 use toml::de::ValueDeserializer;
@@ -18,11 +19,44 @@ const NAMESPACED: &str = "teravars.include";
 #[derive(Debug)]
 pub(super) struct Includes {
     pub(super) paths: Vec<String>,
+    pub(super) value_span: Option<Range<usize>>,
     name: Option<&'static str>,
     ambiguous: Option<&'static str>,
 }
 
 impl Includes {
+    /// Rewrite just the include value and retain the original physical line
+    /// count, including CRLFs. Everything outside that value is untouched.
+    pub(super) fn replacement(&self, text: &str, paths: &[String]) -> Option<String> {
+        let span = self.value_span.as_ref()?;
+        if self.paths.as_slice() == paths {
+            return None;
+        }
+        let mut replacement = String::with_capacity(text.len());
+        replacement.push_str(&text[..span.start]);
+        replacement.push('[');
+        for (i, path) in paths.iter().enumerate() {
+            if i != 0 {
+                replacement.push_str(", ");
+            }
+            encode_string(&mut replacement, path);
+        }
+        for line in text[span.clone()].split_inclusive('\n') {
+            if line.ends_with("\r\n") {
+                replacement.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                replacement.push('\n');
+            }
+        }
+        replacement.push(']');
+        replacement.push_str(&text[span.end..]);
+        Some(replacement)
+    }
+
+    pub(super) fn invalid_error(&self, source: &SourceId, cause: impl std::fmt::Display) -> Error {
+        invalid(source, self.name.unwrap_or(ROOT), cause)
+    }
+
     pub(super) fn check_rendered(&self, parsed: &toml::Table, source: &SourceId) -> Result<()> {
         if self.ambiguous.is_none() {
             return Ok(());
@@ -55,9 +89,46 @@ impl Includes {
     }
 }
 
+fn encode_string(output: &mut String, value: &str) {
+    use std::fmt::Write;
+
+    output.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{0}'..='\u{1f}' | '\u{7f}' => {
+                write!(output, "\\u{:04X}", c as u32).unwrap();
+            }
+            _ => output.push(c),
+        }
+    }
+    output.push('"');
+}
+
+#[derive(Debug)]
+pub(super) enum IncludeScanError {
+    Invalid(Error, Range<usize>),
+    Conflict(Error, Range<usize>),
+}
+
+impl From<IncludeScanError> for Error {
+    fn from(error: IncludeScanError) -> Self {
+        match error {
+            IncludeScanError::Invalid(error, _) | IncludeScanError::Conflict(error, _) => error,
+        }
+    }
+}
+
 // Locate static assignments in the source without requiring unrelated
 // template values to be valid TOML before rendering.
-pub(super) fn extract_include_paths(text: &str, source: &SourceId) -> Result<Includes> {
+pub(super) fn extract_include_paths(
+    text: &str,
+    source: &SourceId,
+) -> std::result::Result<Includes, IncludeScanError> {
     use TokenKind::*;
 
     let mut tokens = Tokens::new(text).peekable();
@@ -133,7 +204,7 @@ pub(super) fn extract_include_paths(text: &str, source: &SourceId) -> Result<Inc
                     if take(&mut tokens, Equals).is_some()
                         && take(&mut tokens, LeftCurlyBracket).is_some()
                     {
-                        if let Some(value) = inline_include(text, &mut tokens, source)? {
+                        if let Some(value) = inline_include(&mut tokens, source)? {
                             if matches!(section, Section::Ambiguous) {
                                 ambiguous = Some(NAMESPACED);
                             } else {
@@ -155,7 +226,7 @@ pub(super) fn extract_include_paths(text: &str, source: &SourceId) -> Result<Inc
             if matches!(section, Section::Ambiguous) {
                 ambiguous = Some(name);
             } else {
-                record(slot, &text[start..end], source, name)?;
+                record(slot, start..end, source, name)?;
             }
         } else {
             value_end(&mut tokens, &first, false);
@@ -163,24 +234,34 @@ pub(super) fn extract_include_paths(text: &str, source: &SourceId) -> Result<Inc
     }
 
     let (value, name) = match (root, namespaced) {
-        (Some(_), Some(_)) => {
-            return Err(Error::IncludeConflict {
-                path: source.to_diagnostic_path(),
-            });
+        (Some(_), Some(span)) => {
+            return Err(IncludeScanError::Conflict(
+                Error::IncludeConflict {
+                    path: source.to_diagnostic_path(),
+                },
+                span,
+            ));
         }
         (Some(value), None) => (Some(value), Some(ROOT)),
         (None, Some(value)) => (Some(value), Some(NAMESPACED)),
         (None, None) => (None, None),
     };
-    let paths = if let (Some(value), Some(name)) = (value, name) {
-        ValueDeserializer::parse(value.trim_matches([' ', '\t', '\r', '\n']))
+    let (paths, value_span) = if let (Some(span), Some(name)) = (value, name) {
+        let raw = &text[span.clone()];
+        let value = raw.trim_matches([' ', '\t', '\r', '\n']);
+        let start = span.start + raw.len() - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
+        let paths = ValueDeserializer::parse(value)
             .and_then(Vec::<String>::deserialize)
-            .map_err(|err| invalid(source, name, err))?
+            .map_err(|err| {
+                IncludeScanError::Invalid(invalid(source, name, err), start..start + value.len())
+            })?;
+        (paths, Some(start..start + value.len()))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     Ok(Includes {
         paths,
+        value_span,
         name,
         ambiguous,
     })
@@ -193,11 +274,10 @@ enum Section {
     Ambiguous,
 }
 
-fn inline_include<'a>(
-    text: &'a str,
-    tokens: &mut Peekable<Tokens<'a>>,
+fn inline_include(
+    tokens: &mut Peekable<Tokens<'_>>,
     source: &SourceId,
-) -> Result<Option<&'a str>> {
+) -> std::result::Result<Option<Range<usize>>, IncludeScanError> {
     use TokenKind::*;
 
     let mut value = None;
@@ -217,7 +297,7 @@ fn inline_include<'a>(
         };
         if let Some(eq) = eq {
             let end = value_end(tokens, &eq, true);
-            record(&mut value, &text[eq.end..end], source, NAMESPACED)?;
+            record(&mut value, eq.end..end, source, NAMESPACED)?;
         } else {
             value_end(tokens, &first, true);
         }
@@ -225,21 +305,26 @@ fn inline_include<'a>(
             break;
         }
     }
-    if take(tokens, RightCurlyBracket).is_some() || value.is_none() {
-        Ok(value)
-    } else {
-        Err(invalid(source, NAMESPACED, "unclosed inline table"))
+    match (take(tokens, RightCurlyBracket), value) {
+        (None, Some(span)) => Err(IncludeScanError::Invalid(
+            invalid(source, NAMESPACED, "unclosed inline table"),
+            span,
+        )),
+        (_, value) => Ok(value),
     }
 }
 
-fn record<'a>(
-    slot: &mut Option<&'a str>,
-    value: &'a str,
+fn record(
+    slot: &mut Option<Range<usize>>,
+    value: Range<usize>,
     source: &SourceId,
     name: &str,
-) -> Result<()> {
-    if slot.replace(value).is_some() {
-        Err(invalid(source, name, "duplicate declaration"))
+) -> std::result::Result<(), IncludeScanError> {
+    if slot.replace(value.clone()).is_some() {
+        Err(IncludeScanError::Invalid(
+            invalid(source, name, "duplicate declaration"),
+            value,
+        ))
     } else {
         Ok(())
     }
@@ -558,4 +643,55 @@ pub(super) fn raw_block_end(text: &str, mut offset: usize) -> (usize, usize) {
         }
     }
     (text.len(), text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacements_preserve_assignment_surroundings() {
+        let source = SourceId::Name("example".to_owned());
+        let paths = vec!["C:\\new\\\"name\".toml\n".to_owned()];
+        for (prefix, suffix) in [
+            ("include = \t", " # keep\r\nx = 1\r\n"),
+            ("'teravars'.\"include\" = ", " # keep\r\nx = 1\r\n"),
+            ("[teravars]\r\ninclude = ", " # keep\r\nx = 1\r\n"),
+            ("teravars = { include = ", ", other = 1 } # keep\r\n"),
+        ] {
+            let value = "[\r\n  'old.toml',\r\n]";
+            let input = format!("{prefix}{value}{suffix}");
+            let includes = extract_include_paths(&input, &source).unwrap();
+            assert_eq!(
+                includes.value_span,
+                Some(prefix.len()..prefix.len() + value.len())
+            );
+            assert!(includes.replacement(&input, &includes.paths).is_none());
+            let replaced = includes.replacement(&input, &paths).unwrap();
+            assert!(replaced.starts_with(prefix));
+            assert!(replaced.ends_with(suffix));
+            assert_eq!(
+                replaced.matches("\r\n").count(),
+                input.matches("\r\n").count()
+            );
+            assert_eq!(
+                extract_include_paths(&replaced, &source).unwrap().paths,
+                paths
+            );
+            replaced.parse::<toml::Table>().unwrap();
+        }
+    }
+
+    #[test]
+    fn scanner_distinguishes_invalid_include_from_conflict() {
+        let source = SourceId::Name("example".to_owned());
+        assert!(matches!(
+            extract_include_paths("include = 'old.toml'", &source),
+            Err(IncludeScanError::Invalid(Error::Extract(_), _))
+        ));
+        assert!(matches!(
+            extract_include_paths("include = []\nteravars.include = []", &source),
+            Err(IncludeScanError::Conflict(Error::IncludeConflict { .. }, _))
+        ));
+    }
 }
