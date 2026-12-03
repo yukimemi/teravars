@@ -316,6 +316,62 @@ In particular, a backslash escape inside a deferred tag in a TOML basic
 string is not decoded before the second Tera render. Check escaping against
 Tera's runtime syntax, or use TOML literal strings to avoid that ambiguity.
 
+### Consumer compatibility policies
+
+The default remains per-source rendering, cumulative vars and recursive
+merge. For todoke-style sibling includes, use
+`LoadOptions::new().with_vars_scope(VarsScope::SiblingIsolated)`: every sibling
+inherits the same scope and the declaring file sees all child contributions.
+Include paths are rendered as decoded strings and encoded back into TOML;
+`~/` resolves relative to the user's home directory at every nesting level.
+
+For shun-style merge-before-render:
+
+```rust
+use teravars::{LoadOptions, MergePolicy, RenderMode};
+
+let mut options = LoadOptions::new()
+    .default_merge_policy(MergePolicy::Replace)
+    .with_render_mode(RenderMode::MergeBeforeRender)
+    .preserve_unresolved(true)
+    .recover_errors(true)
+    .defer("args")
+    .defer("args_list")
+    .defer_prefix("file_")
+    .defer_function("now");
+for key in ["apps", "scan_dirs", "overrides"] {
+    options = options.merge_policy(key, MergePolicy::AppendArray);
+}
+for key in ["vars", "keybindings", "theme", "log"] {
+    options = options.merge_policy(key, MergePolicy::ShallowTable);
+}
+```
+
+Use `discover_config_files_with` and `DiscoveryOptions` for explicit filename
+matching, order, file type and enumeration error policies. `AnyEntry` includes
+directories and dangling symlinks so the loader can report their failures.
+`allow_empty_extra` accepts `config..toml`.
+
+Use `load_merged_report(sources, &mut engine, &context, &options)` to inspect
+`report.diagnostics` and `report.rendered`: a failed root may still have
+rendered text and included vars in strict per-source mode. With recovery
+enabled, failed roots do not contribute to merged tables. Diagnostics carry
+source identity, byte spans and one-based line/column where available, plus
+the include ancestry from outermost to innermost. Rendered parse locations
+refer to the text before deferred marker restoration.
+`report.error` identifies a fatal failure; diagnostics marked `recovered`
+belong to discarded roots and do not by themselves mean the load failed.
+
+Merge-before-render requires parseable TOML before templating: string values
+can contain template control blocks, but document-level Tera blocks and
+templated keys/headers are not supported. There is no per-source rendered
+text in this mode, because only final merged values are rendered. Raw vars
+remain in `merged.config["vars"]`; with `preserve_unresolved(true)`, strings
+that fail rendering are retained. Explicitly deferred runtime names/functions
+are retained independently, not partially evaluated. This preserves Tera 1
+launch-time syntax such as `args_list.0` for a consumer's own runtime engine;
+it does not make Tera 2 evaluate Tera 1 syntax.
+
 ## Cargo features
 
 | feature       | default | what it adds |

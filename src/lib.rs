@@ -53,8 +53,11 @@ pub use vars::{
 
 #[cfg(feature = "merge")]
 pub use merge::{
-    ConfigSource, LoadOptions, MergedConfig, RenderedConfig, RenderedSource, SourceId, deep_merge,
-    discover_config_files, load_merged, load_merged_rendered, load_merged_rendered_with,
+    ConfigSource, DiagnosticKind, DiscoveryErrors, DiscoveryFileType, DiscoveryMatch,
+    DiscoveryOptions, DiscoveryOrder, LoadDiagnostic, LoadOptions, LoadReport, MergePolicy,
+    MergedConfig, RenderMode, RenderedConfig, RenderedSource, SourceId, SourceLocation,
+    SourceStage, VarsScope, deep_merge, discover_config_files, discover_config_files_with,
+    load_merged, load_merged_rendered, load_merged_rendered_with, load_merged_report,
     load_merged_sources, load_merged_sources_with, load_merged_with,
 };
 

@@ -4,6 +4,8 @@
 
 mod deferred;
 mod include;
+mod policy;
+pub use policy::*;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -216,6 +218,120 @@ pub struct RenderedConfig {
     pub sources: Vec<RenderedSource>,
 }
 
+/// Coordinate space for a diagnostic span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceStage {
+    /// Comment-stripped source, before document rendering.
+    Source,
+    /// Rendered TOML, before deferred marker restoration.
+    Rendered,
+}
+
+/// Location in a configuration document. Lines and columns are one-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub source: SourceId,
+    pub stage: SourceStage,
+    pub span: Option<std::ops::Range<usize>>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl SourceLocation {
+    fn new(source: SourceId, text: &str, span: Option<std::ops::Range<usize>>) -> Self {
+        let (line, column) = span.as_ref().map_or((None, None), |range| {
+            let prefix = text.get(..range.start).unwrap_or_else(|| {
+                let mut end = range.start.min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &text[..end]
+            });
+            (
+                Some(prefix.bytes().filter(|&b| b == b'\n').count() + 1),
+                Some(prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1),
+            )
+        });
+        Self {
+            source,
+            stage: SourceStage::Source,
+            span,
+            line,
+            column,
+        }
+    }
+
+    fn rendered(mut self) -> Self {
+        self.stage = SourceStage::Rendered;
+        self
+    }
+}
+
+/// Structured source failure. Include ancestry is ordered outermost first.
+#[derive(Debug)]
+pub enum DiagnosticKind {
+    InvalidInclude(Error),
+    SourceToml(toml::de::Error),
+    RenderedToml(toml::de::Error),
+    Other(Error),
+}
+
+#[derive(Debug)]
+pub struct LoadDiagnostic {
+    pub location: SourceLocation,
+    pub included_from: Vec<SourceLocation>,
+    pub kind: DiagnosticKind,
+    /// Whether the loader discarded the failed root and continued.
+    pub recovered: bool,
+}
+
+/// Partial result of a load, including text from unsuccessful TOML parses.
+/// In recovery mode failed roots are excluded from the merged tables.
+#[derive(Debug, Default)]
+pub struct LoadReport {
+    pub rendered: RenderedConfig,
+    pub diagnostics: Vec<LoadDiagnostic>,
+    /// Fatal load error, if any. Recovered failures appear only in diagnostics.
+    pub error: Option<Error>,
+}
+
+pub fn load_merged_report<'a, S: Into<ConfigSource<'a>>>(
+    sources: impl IntoIterator<Item = S>,
+    engine: &mut Engine,
+    extra_ctx: &Context,
+    options: &LoadOptions,
+) -> LoadReport {
+    let mut report = LoadReport::default();
+    let result = load_internal_report(
+        sources,
+        engine,
+        extra_ctx,
+        options,
+        Some(&mut report.rendered.sources),
+        &mut report.diagnostics,
+        Some(&mut report.rendered.merged),
+    );
+    match result {
+        Ok(merged) => report.rendered.merged = merged,
+        Err(err) => {
+            if report.diagnostics.iter().all(|d| d.recovered) {
+                report.diagnostics.push(LoadDiagnostic {
+                    location: SourceLocation::new(
+                        SourceId::Name("<merged config>".into()),
+                        "",
+                        None,
+                    ),
+                    included_from: Vec::new(),
+                    kind: DiagnosticKind::Other(Error::Extract(err.to_string())),
+                    recovered: false,
+                });
+            }
+            report.error = Some(err);
+        }
+    }
+    report
+}
+
 impl RenderedConfig {
     /// Return the single root source if exactly one root was loaded.
     ///
@@ -395,10 +511,11 @@ enum SourceInput<'a> {
     },
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Visited {
     paths: HashSet<PathBuf>,
     names: HashSet<String>,
+    identities: HashSet<std::sync::Arc<same_file::Handle>>,
 }
 
 struct LoadState<'a> {
@@ -406,6 +523,9 @@ struct LoadState<'a> {
     config: Table,
     visited: Visited,
     rendered_sources: Option<&'a mut Vec<RenderedSource>>,
+    diagnostics: &'a mut Vec<LoadDiagnostic>,
+    ancestry: Vec<SourceLocation>,
+    options: &'a LoadOptions,
 }
 
 fn load_internal<'a, S: Into<ConfigSource<'a>>>(
@@ -415,26 +535,81 @@ fn load_internal<'a, S: Into<ConfigSource<'a>>>(
     options: &LoadOptions,
     rendered_sources: Option<&mut Vec<RenderedSource>>,
 ) -> Result<MergedConfig> {
+    load_internal_report(
+        sources,
+        engine,
+        extra_ctx,
+        options,
+        rendered_sources,
+        &mut Vec::new(),
+        None,
+    )
+}
+
+fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
+    sources: impl IntoIterator<Item = S>,
+    engine: &mut Engine,
+    extra_ctx: &Context,
+    options: &LoadOptions,
+    rendered_sources: Option<&mut Vec<RenderedSource>>,
+    diagnostics: &mut Vec<LoadDiagnostic>,
+    partial: Option<&mut MergedConfig>,
+) -> Result<MergedConfig> {
     let mut deferred = Deferred::new(options, engine)?;
     let mut state = LoadState {
         vars: Table::new(),
         config: Table::new(),
         visited: Visited::default(),
         rendered_sources,
+        diagnostics,
+        ancestry: Vec::new(),
+        options,
     };
 
     for source in sources {
         let source = source.into();
-        load_source_recursive(
+        let before = state.diagnostics.len();
+        let snapshot = options.recover().then(|| {
+            (
+                state.vars.clone(),
+                state.config.clone(),
+                state.visited.clone(),
+            )
+        });
+        if let Err(err) = load_source_recursive(
             source.as_input(),
             true,
             engine,
             extra_ctx,
             &mut deferred,
             &mut state,
-        )?;
+            &mut None,
+        ) {
+            if let Some((vars, config, visited)) = snapshot {
+                for diagnostic in &mut state.diagnostics[before..] {
+                    diagnostic.recovered = true;
+                }
+                state.vars = vars;
+                state.config = config;
+                state.visited = visited;
+            } else {
+                if let Some(partial) = partial {
+                    deferred.restore(&mut state.vars)?;
+                    deferred.restore(&mut state.config)?;
+                    partial.vars = state.vars;
+                    partial.config = state.config;
+                }
+                return Err(err);
+            }
+        }
     }
-
+    if options.render_mode() == RenderMode::MergeBeforeRender {
+        state.vars = options.render_values(&mut state.config, engine, extra_ctx)?;
+        return Ok(MergedConfig {
+            vars: state.vars,
+            config: state.config,
+        });
+    }
     if !state.vars.is_empty() {
         let merged_vars_id = SourceId::Name("<merged vars>".into());
         deferred.resolve(
@@ -462,11 +637,58 @@ fn load_source_recursive(
     extra_ctx: &Context,
     deferred: &mut Deferred<'_>,
     state: &mut LoadState<'_>,
+    contribution: &mut Option<Table>,
+) -> Result<()> {
+    let id = match &input {
+        SourceInput::Path(path) => SourceId::Path(path.to_path_buf()),
+        SourceInput::String { name, .. } => SourceId::Name((*name).to_owned()),
+    };
+    let before = state.diagnostics.len();
+    let result = load_source_inner(
+        input,
+        is_root,
+        engine,
+        extra_ctx,
+        deferred,
+        state,
+        contribution,
+    );
+    if let Err(err) = &result {
+        if state.diagnostics.len() == before {
+            state.diagnostics.push(LoadDiagnostic {
+                location: SourceLocation::new(id, "", None),
+                included_from: state.ancestry.clone(),
+                kind: DiagnosticKind::Other(Error::Extract(err.to_string())),
+                recovered: false,
+            });
+        }
+    }
+    result
+}
+
+fn load_source_inner(
+    input: SourceInput<'_>,
+    is_root: bool,
+    engine: &mut Engine,
+    extra_ctx: &Context,
+    deferred: &mut Deferred<'_>,
+    state: &mut LoadState<'_>,
+    contributed: &mut Option<Table>,
 ) -> Result<()> {
     let (source_id, raw): (SourceId, Cow<'_, str>) = match input {
         SourceInput::Path(path) => {
             let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             if !state.visited.paths.insert(canonical.clone()) {
+                return Err(Error::IncludeCycle { path: canonical });
+            }
+            let identity =
+                std::sync::Arc::new(same_file::Handle::from_path(path).map_err(|e| {
+                    Error::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", path.display()),
+                    ))
+                })?);
+            if !state.visited.identities.insert(identity) {
                 return Err(Error::IncludeCycle { path: canonical });
             }
             let raw = std::fs::read_to_string(path).map_err(|e| {
@@ -516,34 +738,129 @@ fn load_source_recursive(
     // are preserved, so error locations still line up with the source.
     let raw = strip_toml_comments(&raw);
 
-    let include_paths = extract_include_paths(&raw, &source_id)?;
-    for raw_inc in &include_paths.paths {
-        if deferred.active() {
-            deferred.protect(raw_inc, &source_id, false)?;
+    let include_paths = extract_include_paths(&raw, &source_id).map_err(|err| {
+        let (err, span) = match err {
+            include::IncludeScanError::Invalid(err, span)
+            | include::IncludeScanError::Conflict(err, span) => (err, span),
+        };
+        state.diagnostics.push(LoadDiagnostic {
+            location: SourceLocation::new(source_id.clone(), &raw, Some(span)),
+            included_from: state.ancestry.clone(),
+            kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+            recovered: false,
+        });
+        err
+    })?;
+    let isolated = state.options.vars_scope() == VarsScope::SiblingIsolated;
+    let inherited = (isolated && !include_paths.paths.is_empty()).then(|| state.vars.clone());
+    let mut rendered_paths = Vec::with_capacity(include_paths.paths.len());
+    let includes_result = (|| {
+        for raw_inc in &include_paths.paths {
+            let resolved = (|| {
+                if state.options.render_mode() == RenderMode::MergeBeforeRender {
+                    if state.options.runtime_template(raw_inc) {
+                        return Err(include_paths.invalid_error(&source_id, "runtime include path"));
+                    }
+                } else if deferred.active() {
+                    deferred.protect(raw_inc, &source_id, false)?;
+                }
+                let rendered_inc = engine.render(raw_inc, extra_ctx).map_err(|e| {
+                    Error::Render(format!("{source_id} include: {}", error_msg(&e)))
+                })?;
+                let inc_path = resolve_include_path(&input, &source_id, &rendered_inc)?;
+                Ok((rendered_inc, inc_path))
+            })();
+            let (rendered_inc, inc_path) = resolved.inspect_err(|err: &Error| {
+                state.diagnostics.push(LoadDiagnostic {
+                    location: SourceLocation::new(
+                        source_id.clone(),
+                        &raw,
+                        include_paths.value_span.clone(),
+                    ),
+                    included_from: state.ancestry.clone(),
+                    kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+                    recovered: false,
+                });
+            })?;
+            rendered_paths.push(rendered_inc);
+            if let Some(inherited) = &inherited {
+                state.vars.clone_from(inherited);
+            }
+            state.ancestry.push(SourceLocation::new(
+                source_id.clone(),
+                &raw,
+                include_paths.value_span.clone(),
+            ));
+            let mut child_contribution = None;
+            let result = load_source_recursive(
+                SourceInput::Path(&inc_path),
+                false,
+                engine,
+                extra_ctx,
+                deferred,
+                state,
+                &mut child_contribution,
+            );
+            state.ancestry.pop();
+            if let Some(child_vars) = child_contribution {
+                merge_contribution(state.options, contributed, child_vars);
+            }
+            result?;
         }
-        let rendered_inc = engine
-            .render(raw_inc, extra_ctx)
-            .map_err(|e| Error::Render(format!("{source_id} include: {}", error_msg(&e))))?;
-        let inc_path = resolve_include_path(&input, &source_id, &rendered_inc)?;
-        load_source_recursive(
-            SourceInput::Path(&inc_path),
-            false,
-            engine,
-            extra_ctx,
-            deferred,
-            state,
-        )?;
+        Ok::<(), Error>(())
+    })();
+    if let Some(inherited) = inherited {
+        state.vars = inherited;
+        if let Some(child_vars) = &contributed {
+            state
+                .options
+                .merge_vars(&mut state.vars, child_vars.clone());
+        }
+    }
+    includes_result?;
+    let ambiguous_location = include_paths
+        .ambiguous_span()
+        .map(|span| SourceLocation::new(source_id.clone(), &raw, Some(span)));
+    let rewritten = include_paths.replacement(&raw, &rendered_paths);
+    let raw = rewritten.as_deref().unwrap_or(&raw);
+    if state.options.render_mode() == RenderMode::MergeBeforeRender {
+        let mut parsed: Table = raw.parse().map_err(|e: toml::de::Error| {
+            let message = e.to_string();
+            state.diagnostics.push(LoadDiagnostic {
+                location: SourceLocation::new(source_id.clone(), raw, e.span()),
+                included_from: state.ancestry.clone(),
+                kind: DiagnosticKind::SourceToml(e),
+                recovered: false,
+            });
+            Error::Extract(format!("{source_id}: {message}"))
+        })?;
+        include_paths
+            .check_rendered(&parsed, &source_id)
+            .inspect_err(|err| {
+                record_ambiguous_include(state, &ambiguous_location, err);
+            })?;
+        parsed.remove("include");
+        parsed.remove("teravars");
+        if let Some(Value::Table(vars)) = parsed.get("vars") {
+            if isolated {
+                merge_contribution(state.options, contributed, vars.clone());
+            }
+            state.options.merge_vars(&mut state.vars, vars.clone());
+        }
+        state.options.merge_tables(&mut state.config, parsed);
+        return Ok(());
     }
 
     let protected;
     let mut classified = None;
     let raw = if deferred.active() {
-        let (text, annotated) = deferred.protect_classified(&raw, &source_id)?;
+        let (text, annotated) = deferred.protect_classified(raw, &source_id)?;
         protected = text;
-        classified = annotated.map(|vars| deferred::classified_vars(&state.vars, vars));
+        classified =
+            annotated.map(|vars| deferred::classified_vars(&state.vars, vars, state.options));
         protected.as_str()
     } else {
-        raw.as_ref()
+        raw
     };
     let file_vars = extract_vars(raw).map_err(|e| match e {
         Error::Extract(msg) => Error::Extract(format!("{source_id}: {msg}")),
@@ -551,7 +868,9 @@ fn load_source_recursive(
     })?;
 
     let mut resolution_vars = state.vars.clone();
-    deep_merge(&mut resolution_vars, file_vars);
+    if !file_vars.is_empty() {
+        state.options.merge_vars(&mut resolution_vars, file_vars);
+    }
     // Best-effort per-file resolution: a [vars] entry in this file may
     // legitimately reference vars introduced by a later file in the merge
     // chain, so we tolerate `ResolveNotConverged` / render errors here.
@@ -571,15 +890,43 @@ fn load_source_recursive(
     ctx.insert("vars", &resolution_vars);
     deferred.validate_indirect(raw, &source_id, &ctx, classified.as_ref())?;
 
-    let (rendered, emissions) = deferred
-        .render(raw, engine, &ctx)
-        .map_err(|e| include_paths.render_error(&source_id, error_msg(&e)))?;
+    let (rendered, emissions) = deferred.render(raw, engine, &ctx).map_err(|e| {
+        let err = include_paths.render_error(&source_id, error_msg(&e));
+        record_ambiguous_include(state, &ambiguous_location, &err);
+        err
+    })?;
 
-    let mut parsed: Table = rendered
-        .parse()
-        .map_err(|e: toml::de::Error| Error::Extract(format!("{source_id}: {e}")))?;
+    let mut parsed = match rendered.parse::<Table>() {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let location = SourceLocation::new(source_id.clone(), &rendered, e.span()).rendered();
+            let message = e.to_string();
+            state.diagnostics.push(LoadDiagnostic {
+                location,
+                included_from: state.ancestry.clone(),
+                kind: DiagnosticKind::RenderedToml(e),
+                recovered: false,
+            });
+            if let Some(sources) = &mut state.rendered_sources {
+                let restored = deferred.restore_invalid_rendered(
+                    rendered,
+                    emissions.as_ref().map(|e| e.prefix.as_str()),
+                )?;
+                sources.push(RenderedSource {
+                    id: source_id.clone(),
+                    is_root,
+                    rendered: restored,
+                });
+            }
+            return Err(Error::Extract(format!("{source_id}: {message}")));
+        }
+    };
 
-    include_paths.check_rendered(&parsed, &source_id)?;
+    include_paths
+        .check_rendered(&parsed, &source_id)
+        .inspect_err(|err| {
+            record_ambiguous_include(state, &ambiguous_location, err);
+        })?;
     deferred
         .normalize(&mut parsed, emissions.as_ref())
         .map_err(|e| Error::Render(format!("{source_id}: {}", error_msg(&e))))?;
@@ -600,59 +947,42 @@ fn load_source_recursive(
     parsed.remove("teravars");
 
     if let Some(Value::Table(rendered_vars)) = parsed.get("vars").cloned() {
-        deep_merge(&mut state.vars, rendered_vars);
+        if isolated {
+            merge_contribution(state.options, contributed, rendered_vars.clone());
+        }
+        state.options.merge_vars(&mut state.vars, rendered_vars);
     }
 
-    deep_merge(&mut state.config, parsed);
+    state.options.merge_tables(&mut state.config, parsed);
 
     Ok(())
 }
 
+fn record_ambiguous_include(
+    state: &mut LoadState<'_>,
+    location: &Option<SourceLocation>,
+    err: &Error,
+) {
+    if let Some(location) = location {
+        state.diagnostics.push(LoadDiagnostic {
+            location: location.clone(),
+            included_from: state.ancestry.clone(),
+            kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+            recovered: false,
+        });
+    }
+}
+
+fn merge_contribution(options: &LoadOptions, contribution: &mut Option<Table>, vars: Table) {
+    if let Some(existing) = contribution {
+        options.merge_vars(existing, vars);
+    } else {
+        *contribution = Some(vars);
+    }
+}
+
 pub fn discover_config_files(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
-    let dir = dir.as_ref();
-    let mut files = Vec::new();
-
-    for entry in std::fs::read_dir(dir).map_err(|e| {
-        Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("{}: {e}", dir.display()),
-        ))
-    })? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if matches_config_pattern(name) {
-            files.push(path);
-        }
-    }
-
-    files.sort_by(|a, b| {
-        let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        file_rank(na).cmp(&file_rank(nb)).then_with(|| na.cmp(nb))
-    });
-
-    Ok(files)
-}
-
-fn matches_config_pattern(name: &str) -> bool {
-    name == "config.toml"
-        || (name.starts_with("config.")
-            && name.ends_with(".toml")
-            && name.len() > "config..toml".len())
-}
-
-fn file_rank(name: &str) -> u8 {
-    match name {
-        "config.toml" => 0,
-        "config.local.toml" => 2,
-        _ => 1,
-    }
+    discover_config_files_with(dir, &DiscoveryOptions::default())
 }
 
 pub fn deep_merge(base: &mut Table, overlay: Table) {
@@ -678,6 +1008,15 @@ fn resolve_include_path(
     source_id: &SourceId,
     rendered_include: &str,
 ) -> Result<PathBuf> {
+    let home;
+    let rendered_include = if let Some(rest) = rendered_include.strip_prefix("~/") {
+        home = dirs::home_dir()
+            .ok_or_else(|| Error::Extract(format!("{source_id}: cannot determine home directory")))?
+            .join(rest);
+        return Ok(home);
+    } else {
+        rendered_include
+    };
     let target = Path::new(rendered_include);
     if target.is_absolute() {
         return Ok(target.to_path_buf());
@@ -724,7 +1063,9 @@ mod tests {
     use super::*;
 
     fn extract_include_paths(text: &str, path: &Path) -> Result<Vec<String>> {
-        include::extract_include_paths(text, &SourceId::from(path)).map(|includes| includes.paths)
+        include::extract_include_paths(text, &SourceId::from(path))
+            .map(|includes| includes.paths)
+            .map_err(Error::from)
     }
 
     #[test]
@@ -766,23 +1107,6 @@ cert = "/etc/cert"
         deep_merge(&mut base, overlay);
         let items = base.get("items").and_then(|v| v.as_array()).unwrap();
         assert_eq!(items.len(), 4);
-    }
-
-    #[test]
-    fn matches_config_pattern_examples() {
-        assert!(matches_config_pattern("config.toml"));
-        assert!(matches_config_pattern("config.local.toml"));
-        assert!(matches_config_pattern("config.linux.toml"));
-
-        assert!(!matches_config_pattern("config..toml"));
-        assert!(!matches_config_pattern("other.toml"));
-        assert!(!matches_config_pattern("config.toml.bak"));
-    }
-
-    #[test]
-    fn file_rank_orders_correctly() {
-        assert!(file_rank("config.toml") < file_rank("config.linux.toml"));
-        assert!(file_rank("config.linux.toml") < file_rank("config.local.toml"));
     }
 
     #[test]
