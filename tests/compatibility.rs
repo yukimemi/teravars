@@ -107,6 +107,41 @@ fn hard_linked_roots_are_duplicates() {
 }
 
 #[test]
+fn repeated_root_is_rejected_by_default() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root.toml");
+    fs::write(&root, "value = 1\n").unwrap();
+    assert!(matches!(
+        load_merged_with(
+            [root.clone(), root],
+            &mut Engine::new(),
+            &Context::new(),
+            &LoadOptions::new(),
+        ),
+        Err(Error::IncludeCycle { .. })
+    ));
+}
+
+#[test]
+fn duplicate_string_names_are_rejected_even_with_independent_roots() {
+    for independent in [false, true] {
+        let report = load_merged_report(
+            [
+                ConfigSource::string("duplicate.toml", "a = 1\n"),
+                ConfigSource::string("duplicate.toml", "b = 2\n"),
+            ],
+            &mut Engine::new(),
+            &Context::new(),
+            &LoadOptions::new().independent_roots(independent),
+        );
+        assert!(matches!(
+            report.error,
+            Some(Error::IncludeCycle { path }) if path == std::path::Path::new("duplicate.toml")
+        ));
+    }
+}
+
+#[test]
 fn invalid_render_retains_text_and_include_vars() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("root.toml");
@@ -537,6 +572,8 @@ fn comment_preservation_distinguishes_real_tags() {
 literal = "before {# {{ missing }} {% if false %} #} after {# second #}"
 mixed = "before {# comment #}{{ vars.label }}"
 control = "{# comment #}{% if true %}yes{% endif %}"
+unterminated = "open {# x"
+raw = "{# {{ missing }} #} {% raw %}{{ q }}{% endraw %}"
 [vars]
 label = "value"
 "#,
@@ -553,6 +590,8 @@ label = "value"
     );
     assert_eq!(config["mixed"].as_str(), Some("before value"));
     assert_eq!(config["control"].as_str(), Some("yes"));
+    assert_eq!(config["unterminated"].as_str(), Some("open {# x"));
+    assert_eq!(config["raw"].as_str(), Some(" {{ q }}"));
 }
 
 #[test]
