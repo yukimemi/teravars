@@ -35,6 +35,26 @@ fn expanded_include_is_valid_toml() {
 }
 
 #[test]
+fn expanded_include_filename_is_not_rendered_twice() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root.toml");
+    let filename = "{{ missing }}.toml";
+    fs::write(dir.path().join(filename), "[vars]\neditor = 'nvim'\n").unwrap();
+    fs::write(
+        &root,
+        "include = ['{{ filename }}'] {# trailing comment #}\ncommand = '{{ vars.editor }}'\n",
+    )
+    .unwrap();
+    let mut ctx = Context::new();
+    ctx.insert("filename", filename);
+    let result =
+        load_merged_rendered([ConfigSource::path(root)], &mut Engine::new(), &ctx).unwrap();
+    let parsed: toml::Table = result.rendered_root().unwrap().parse().unwrap();
+    assert_eq!(parsed["include"][0].as_str(), Some(filename));
+    assert_eq!(result.merged.config["command"].as_str(), Some("nvim"));
+}
+
+#[test]
 fn hard_link_cycle_is_rejected() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("root.toml");
@@ -149,6 +169,39 @@ fn sibling_scope_isolated_but_parent_sees_children() {
 }
 
 #[test]
+fn isolated_failure_keeps_successful_siblings_and_nested_contributions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root.toml");
+    fs::write(&root, "include = ['a.toml', 'b.toml']\n").unwrap();
+    fs::write(
+        dir.path().join("a.toml"),
+        "[vars]\neditor = 'nvim'\nitems = ['a']\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.toml"),
+        "include = ['leaf.toml', 'bad.toml']\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("leaf.toml"), "[vars]\nitems = ['leaf']\n").unwrap();
+    fs::write(dir.path().join("bad.toml"), "bad = [\n").unwrap();
+    let report = load_merged_report(
+        [root],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new().with_vars_scope(VarsScope::SiblingIsolated),
+    );
+    assert!(report.error.is_some());
+    let merged = report.rendered.merged;
+    assert_eq!(merged.vars["editor"].as_str(), Some("nvim"));
+    assert_eq!(
+        merged.vars["items"],
+        toml::Value::Array(vec!["a".into(), "leaf".into()])
+    );
+    assert_eq!(merged.config["vars"].as_table(), Some(&merged.vars));
+}
+
+#[test]
 fn nested_sibling_scope_preserves_inherited_arrays_once() {
     let dir = TempDir::new().unwrap();
     let base = dir.path().join("base.toml");
@@ -213,6 +266,33 @@ fn nested_failure_has_ancestry() {
         DiagnosticKind::InvalidInclude(_)
     ));
     assert_eq!(report.diagnostics[0].included_from.len(), 2);
+}
+
+#[test]
+fn ambiguous_include_report_has_source_location_and_ancestry() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root.toml");
+    let child = dir.path().join("child.toml");
+    fs::write(&root, "include = ['child.toml']\n").unwrap();
+    let declaration = "include = ['machine.toml']";
+    let mut ctx = Context::new();
+    ctx.insert("show_app", &false);
+    for suffix in ["", "ready = '{{ vars.ready }}'\n"] {
+        let raw = format!("{{% if show_app %}}\n[app]\n{{% endif %}}\n{declaration}\n{suffix}");
+        fs::write(&child, &raw).unwrap();
+        let report = load_merged_report([&root], &mut Engine::new(), &ctx, &LoadOptions::new());
+        assert!(report.error.is_some());
+        let diagnostic = &report.diagnostics[0];
+        assert!(matches!(diagnostic.kind, DiagnosticKind::InvalidInclude(_)));
+        assert_eq!(diagnostic.location.line, Some(4));
+        assert_eq!(diagnostic.location.column, Some(1));
+        assert_eq!(&raw[diagnostic.location.span.clone().unwrap()], declaration);
+        assert_eq!(diagnostic.included_from.len(), 1);
+        assert_eq!(
+            diagnostic.included_from[0].source.as_path(),
+            Some(root.as_path())
+        );
+    }
 }
 
 #[test]

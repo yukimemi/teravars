@@ -583,6 +583,7 @@ fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
             extra_ctx,
             &mut deferred,
             &mut state,
+            &mut None,
         ) {
             if let Some((vars, config, visited)) = snapshot {
                 for diagnostic in &mut state.diagnostics[before..] {
@@ -636,13 +637,22 @@ fn load_source_recursive(
     extra_ctx: &Context,
     deferred: &mut Deferred<'_>,
     state: &mut LoadState<'_>,
-) -> Result<Option<Table>> {
+    contribution: &mut Option<Table>,
+) -> Result<()> {
     let id = match &input {
         SourceInput::Path(path) => SourceId::Path(path.to_path_buf()),
         SourceInput::String { name, .. } => SourceId::Name((*name).to_owned()),
     };
     let before = state.diagnostics.len();
-    let result = load_source_inner(input, is_root, engine, extra_ctx, deferred, state);
+    let result = load_source_inner(
+        input,
+        is_root,
+        engine,
+        extra_ctx,
+        deferred,
+        state,
+        contribution,
+    );
     if let Err(err) = &result {
         if state.diagnostics.len() == before {
             state.diagnostics.push(LoadDiagnostic {
@@ -663,7 +673,8 @@ fn load_source_inner(
     extra_ctx: &Context,
     deferred: &mut Deferred<'_>,
     state: &mut LoadState<'_>,
-) -> Result<Option<Table>> {
+    contributed: &mut Option<Table>,
+) -> Result<()> {
     let (source_id, raw): (SourceId, Cow<'_, str>) = match input {
         SourceInput::Path(path) => {
             let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -742,57 +753,62 @@ fn load_source_inner(
     })?;
     let isolated = state.options.vars_scope() == VarsScope::SiblingIsolated;
     let inherited = (isolated && !include_paths.paths.is_empty()).then(|| state.vars.clone());
-    let mut contributed = None;
     let mut rendered_paths = Vec::with_capacity(include_paths.paths.len());
-    for raw_inc in &include_paths.paths {
-        let resolved = (|| {
-            if state.options.render_mode() == RenderMode::MergeBeforeRender {
-                if state.options.runtime_template(raw_inc) {
-                    return Err(include_paths.invalid_error(&source_id, "runtime include path"));
+    let includes_result = (|| {
+        for raw_inc in &include_paths.paths {
+            let resolved = (|| {
+                if state.options.render_mode() == RenderMode::MergeBeforeRender {
+                    if state.options.runtime_template(raw_inc) {
+                        return Err(include_paths.invalid_error(&source_id, "runtime include path"));
+                    }
+                } else if deferred.active() {
+                    deferred.protect(raw_inc, &source_id, false)?;
                 }
-            } else if deferred.active() {
-                deferred.protect(raw_inc, &source_id, false)?;
+                let rendered_inc = engine.render(raw_inc, extra_ctx).map_err(|e| {
+                    Error::Render(format!("{source_id} include: {}", error_msg(&e)))
+                })?;
+                let inc_path = resolve_include_path(&input, &source_id, &rendered_inc)?;
+                Ok((rendered_inc, inc_path))
+            })();
+            let (rendered_inc, inc_path) = resolved.inspect_err(|err: &Error| {
+                state.diagnostics.push(LoadDiagnostic {
+                    location: SourceLocation::new(
+                        source_id.clone(),
+                        &raw,
+                        include_paths.value_span.clone(),
+                    ),
+                    included_from: state.ancestry.clone(),
+                    kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+                    recovered: false,
+                });
+            })?;
+            rendered_paths.push(rendered_inc);
+            if let Some(inherited) = &inherited {
+                state.vars.clone_from(inherited);
             }
-            let rendered_inc = engine
-                .render(raw_inc, extra_ctx)
-                .map_err(|e| Error::Render(format!("{source_id} include: {}", error_msg(&e))))?;
-            let inc_path = resolve_include_path(&input, &source_id, &rendered_inc)?;
-            Ok((rendered_inc, inc_path))
-        })();
-        let (rendered_inc, inc_path) = resolved.inspect_err(|err: &Error| {
-            state.diagnostics.push(LoadDiagnostic {
-                location: SourceLocation::new(
-                    source_id.clone(),
-                    &raw,
-                    include_paths.value_span.clone(),
-                ),
-                included_from: state.ancestry.clone(),
-                kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
-                recovered: false,
-            });
-        })?;
-        rendered_paths.push(rendered_inc);
-        if let Some(inherited) = &inherited {
-            state.vars.clone_from(inherited);
+            state.ancestry.push(SourceLocation::new(
+                source_id.clone(),
+                &raw,
+                include_paths.value_span.clone(),
+            ));
+            let mut child_contribution = None;
+            let result = load_source_recursive(
+                SourceInput::Path(&inc_path),
+                false,
+                engine,
+                extra_ctx,
+                deferred,
+                state,
+                &mut child_contribution,
+            );
+            state.ancestry.pop();
+            if let Some(child_vars) = child_contribution {
+                merge_contribution(state.options, contributed, child_vars);
+            }
+            result?;
         }
-        state.ancestry.push(SourceLocation::new(
-            source_id.clone(),
-            &raw,
-            include_paths.value_span.clone(),
-        ));
-        let result = load_source_recursive(
-            SourceInput::Path(&inc_path),
-            false,
-            engine,
-            extra_ctx,
-            deferred,
-            state,
-        );
-        state.ancestry.pop();
-        if let Some(child_vars) = result? {
-            merge_contribution(state.options, &mut contributed, child_vars);
-        }
-    }
+        Ok::<(), Error>(())
+    })();
     if let Some(inherited) = inherited {
         state.vars = inherited;
         if let Some(child_vars) = &contributed {
@@ -801,6 +817,10 @@ fn load_source_inner(
                 .merge_vars(&mut state.vars, child_vars.clone());
         }
     }
+    includes_result?;
+    let ambiguous_location = include_paths
+        .ambiguous_span()
+        .map(|span| SourceLocation::new(source_id.clone(), &raw, Some(span)));
     let rewritten = include_paths.replacement(&raw, &rendered_paths);
     let raw = rewritten.as_deref().unwrap_or(&raw);
     if state.options.render_mode() == RenderMode::MergeBeforeRender {
@@ -814,17 +834,21 @@ fn load_source_inner(
             });
             Error::Extract(format!("{source_id}: {message}"))
         })?;
-        include_paths.check_rendered(&parsed, &source_id)?;
+        include_paths
+            .check_rendered(&parsed, &source_id)
+            .inspect_err(|err| {
+                record_ambiguous_include(state, &ambiguous_location, err);
+            })?;
         parsed.remove("include");
         parsed.remove("teravars");
         if let Some(Value::Table(vars)) = parsed.get("vars") {
             if isolated {
-                merge_contribution(state.options, &mut contributed, vars.clone());
+                merge_contribution(state.options, contributed, vars.clone());
             }
             state.options.merge_vars(&mut state.vars, vars.clone());
         }
         state.options.merge_tables(&mut state.config, parsed);
-        return Ok(contributed);
+        return Ok(());
     }
 
     let protected;
@@ -866,9 +890,11 @@ fn load_source_inner(
     ctx.insert("vars", &resolution_vars);
     deferred.validate_indirect(raw, &source_id, &ctx, classified.as_ref())?;
 
-    let (rendered, emissions) = deferred
-        .render(raw, engine, &ctx)
-        .map_err(|e| include_paths.render_error(&source_id, error_msg(&e)))?;
+    let (rendered, emissions) = deferred.render(raw, engine, &ctx).map_err(|e| {
+        let err = include_paths.render_error(&source_id, error_msg(&e));
+        record_ambiguous_include(state, &ambiguous_location, &err);
+        err
+    })?;
 
     let mut parsed = match rendered.parse::<Table>() {
         Ok(parsed) => parsed,
@@ -896,7 +922,11 @@ fn load_source_inner(
         }
     };
 
-    include_paths.check_rendered(&parsed, &source_id)?;
+    include_paths
+        .check_rendered(&parsed, &source_id)
+        .inspect_err(|err| {
+            record_ambiguous_include(state, &ambiguous_location, err);
+        })?;
     deferred
         .normalize(&mut parsed, emissions.as_ref())
         .map_err(|e| Error::Render(format!("{source_id}: {}", error_msg(&e))))?;
@@ -918,14 +948,29 @@ fn load_source_inner(
 
     if let Some(Value::Table(rendered_vars)) = parsed.get("vars").cloned() {
         if isolated {
-            merge_contribution(state.options, &mut contributed, rendered_vars.clone());
+            merge_contribution(state.options, contributed, rendered_vars.clone());
         }
         state.options.merge_vars(&mut state.vars, rendered_vars);
     }
 
     state.options.merge_tables(&mut state.config, parsed);
 
-    Ok(contributed)
+    Ok(())
+}
+
+fn record_ambiguous_include(
+    state: &mut LoadState<'_>,
+    location: &Option<SourceLocation>,
+    err: &Error,
+) {
+    if let Some(location) = location {
+        state.diagnostics.push(LoadDiagnostic {
+            location: location.clone(),
+            included_from: state.ancestry.clone(),
+            kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+            recovered: false,
+        });
+    }
 }
 
 fn merge_contribution(options: &LoadOptions, contribution: &mut Option<Table>, vars: Table) {

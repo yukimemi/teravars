@@ -21,7 +21,7 @@ pub(super) struct Includes {
     pub(super) paths: Vec<String>,
     pub(super) value_span: Option<Range<usize>>,
     name: Option<&'static str>,
-    ambiguous: Option<&'static str>,
+    ambiguous: Option<(&'static str, Range<usize>)>,
 }
 
 impl Includes {
@@ -53,6 +53,10 @@ impl Includes {
         Some(replacement)
     }
 
+    pub(super) fn ambiguous_span(&self) -> Option<Range<usize>> {
+        self.ambiguous.as_ref().map(|(_, span)| span.clone())
+    }
+
     pub(super) fn invalid_error(&self, source: &SourceId, cause: impl std::fmt::Display) -> Error {
         invalid(source, self.name.unwrap_or(ROOT), cause)
     }
@@ -78,8 +82,8 @@ impl Includes {
     }
 
     pub(super) fn render_error(&self, source: &SourceId, cause: String) -> Error {
-        match self.ambiguous {
-            Some(name) => invalid(
+        match &self.ambiguous {
+            Some((name, _)) => invalid(
                 source,
                 name,
                 format_args!("owning table depends on Tera rendering; rendering failed: {cause}"),
@@ -100,6 +104,9 @@ fn encode_string(output: &mut String, value: &str) {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
+            // Tera must not interpret template delimiters introduced by an
+            // already-expanded filename. TOML decodes these escapes later.
+            '{' => output.push_str("\\u007B"),
             '\u{0}'..='\u{1f}' | '\u{7f}' => {
                 write!(output, "\\u{:04X}", c as u32).unwrap();
             }
@@ -188,8 +195,10 @@ pub(super) fn extract_include_paths(
                 Section::Root => Some((&mut root, ROOT)),
                 Section::Teravars => Some((&mut namespaced, NAMESPACED)),
                 Section::Ambiguous => {
-                    if take(&mut tokens, Equals).is_some() {
-                        ambiguous = Some(ROOT);
+                    if let Some(eq) = take(&mut tokens, Equals) {
+                        let end = value_end(&mut tokens, &eq, false);
+                        ambiguous = Some((ROOT, first.end - first.raw.len()..end));
+                        continue;
                     }
                     None
                 }
@@ -206,7 +215,7 @@ pub(super) fn extract_include_paths(
                     {
                         if let Some(value) = inline_include(&mut tokens, source)? {
                             if matches!(section, Section::Ambiguous) {
-                                ambiguous = Some(NAMESPACED);
+                                ambiguous = Some((NAMESPACED, value));
                             } else {
                                 record(&mut namespaced, value, source, NAMESPACED)?;
                             }
@@ -224,7 +233,7 @@ pub(super) fn extract_include_paths(
             let start = eq.end;
             let end = value_end(&mut tokens, &eq, false);
             if matches!(section, Section::Ambiguous) {
-                ambiguous = Some(name);
+                ambiguous = Some((name, first.end - first.raw.len()..end));
             } else {
                 record(slot, start..end, source, name)?;
             }
