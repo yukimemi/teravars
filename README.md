@@ -335,6 +335,9 @@ let mut options = LoadOptions::new()
     .with_render_mode(RenderMode::MergeBeforeRender)
     .preserve_unresolved(true)
     .recover_errors(true)
+    .independent_roots(true)
+    .raw_vars_single_pass(true)
+    .preserve_comment_only(true)
     .defer("args")
     .defer("args_list")
     .defer_prefix("file_")
@@ -371,6 +374,18 @@ that fail rendering are retained. Explicitly deferred runtime names/functions
 are retained independently, not partially evaluated. This preserves Tera 1
 launch-time syntax such as `args_list.0` for a consumer's own runtime engine;
 it does not make Tera 2 evaluate Tera 1 syntax.
+
+The three compatibility options are independent and disabled by default.
+`independent_roots(true)` allows filesystem aliases and shared includes to
+contribute once per top-level root; duplicate includes and cycles within a
+root still fail, and named sources remain unique. In merge-before-render
+mode, `raw_vars_single_pass(true)` keeps both returned vars tables raw and
+renders other strings once using the final raw bindings: `{{ vars.runtime }}`
+can become `{{ args }}` without evaluating it again. Direct runtime templates
+remain intact. `preserve_comment_only(true)` keeps closed Tera comments and
+surrounding literal text when no output or control tags occur outside comments.
+Mixed templates still follow the normal render and deferral rules. Both
+string-rendering options require `MergeBeforeRender`.
 
 ## Cargo features
 
