@@ -35,7 +35,7 @@ fn expanded_include_is_valid_toml() {
 }
 
 #[test]
-fn hard_link_duplicate_is_rejected() {
+fn hard_link_cycle_is_rejected() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("root.toml");
     fs::write(&root, "include = ['alias.toml']\n").unwrap();
@@ -49,6 +49,41 @@ fn hard_link_duplicate_is_rejected() {
         ),
         Err(Error::IncludeCycle { .. })
     ));
+}
+
+#[test]
+fn hard_linked_sibling_includes_are_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let child = dir.path().join("child.toml");
+    fs::write(&child, "value = 1\n").unwrap();
+    fs::hard_link(&child, dir.path().join("alias.toml")).unwrap();
+    let root = dir.path().join("root.toml");
+    fs::write(&root, "include = ['child.toml', 'alias.toml']\n").unwrap();
+    let err = load_merged_with(
+        [root],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::IncludeCycle { .. }));
+}
+
+#[test]
+fn hard_linked_roots_are_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("first.toml");
+    let second = dir.path().join("second.toml");
+    fs::write(&first, "value = 1\n").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let err = load_merged_with(
+        [first, second],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::IncludeCycle { .. }));
 }
 
 #[test]
@@ -76,6 +111,8 @@ fn invalid_render_retains_text_and_include_vars() {
         DiagnosticKind::RenderedToml(_)
     ));
     assert_eq!(report.diagnostics[0].location.line, Some(3));
+    assert!(report.error.is_some());
+    assert!(!report.diagnostics[0].recovered);
 }
 
 #[test]
@@ -109,6 +146,53 @@ fn sibling_scope_isolated_but_parent_sees_children() {
     )
     .unwrap();
     assert_eq!(cumulative.config["command"].as_str(), Some("one one"));
+}
+
+#[test]
+fn nested_sibling_scope_preserves_inherited_arrays_once() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().join("base.toml");
+    let root = dir.path().join("root.toml");
+    fs::write(&base, "[vars]\nitems = ['base']\n").unwrap();
+    fs::write(
+        dir.path().join("leaf.toml"),
+        "[vars]\nleaf = 'L'\nitems = ['leaf']\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("mid.toml"),
+        "include = ['leaf.toml']\nmid_seen = '{{ vars.leaf }}'\n[vars]\nmid = 'M'\nitems = ['mid']\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("other.toml"),
+        "other_seen = '{{ vars.leaf | default(value=\"-\") }}{{ vars.mid | default(value=\"-\") }}'\n[vars]\nitems = ['other']\n",
+    )
+    .unwrap();
+    fs::write(
+        &root,
+        "include = ['mid.toml', 'other.toml']\nroot_seen = '{{ vars.leaf }}{{ vars.mid }}'\n",
+    )
+    .unwrap();
+    let merged = load_merged_with(
+        [base, root],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new().with_vars_scope(VarsScope::SiblingIsolated),
+    )
+    .unwrap();
+    assert_eq!(merged.config["mid_seen"].as_str(), Some("L"));
+    assert_eq!(merged.config["other_seen"].as_str(), Some("--"));
+    assert_eq!(merged.config["root_seen"].as_str(), Some("LM"));
+    for items in [&merged.vars["items"], &merged.config["vars"]["items"]] {
+        let items: Vec<_> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(items, ["base", "leaf", "mid", "other"]);
+    }
 }
 
 #[test]
@@ -181,6 +265,8 @@ fn merge_before_render_recovery_rolls_back_failed_root_and_include_visits() {
             .recover_errors(true),
     );
     assert_eq!(report.diagnostics.len(), 2);
+    assert!(report.error.is_none());
+    assert!(report.diagnostics.iter().all(|d| d.recovered));
     assert!(matches!(
         report.diagnostics[0].kind,
         DiagnosticKind::SourceToml(_)
@@ -189,4 +275,24 @@ fn merge_before_render_recovery_rolls_back_failed_root_and_include_visits() {
         report.rendered.merged.config["command"].as_str(),
         Some("nvim")
     );
+}
+
+#[test]
+fn final_render_failure_is_fatal_after_recovered_source_error() {
+    use teravars::RenderMode;
+    let report = load_merged_report(
+        [
+            ConfigSource::string("base", "command = '{{ missing }}'\n"),
+            ConfigSource::string("bad", "bad = [\n"),
+        ],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new()
+            .with_render_mode(RenderMode::MergeBeforeRender)
+            .recover_errors(true),
+    );
+    assert!(matches!(report.error, Some(Error::Render(_))));
+    assert_eq!(report.diagnostics.len(), 2);
+    assert!(report.diagnostics[0].recovered);
+    assert!(!report.diagnostics[1].recovered);
 }

@@ -15,6 +15,7 @@ fn shun_options() -> LoadOptions {
             LoadOptions::new()
                 .default_merge_policy(MergePolicy::Replace)
                 .with_render_mode(RenderMode::MergeBeforeRender)
+                .preserve_unresolved(true)
                 .defer("args")
                 .defer("args_list")
                 .defer_prefix("file_")
@@ -25,6 +26,48 @@ fn shun_options() -> LoadOptions {
         .merge_policy("keybindings", MergePolicy::ShallowTable)
         .merge_policy("theme", MergePolicy::ShallowTable)
         .merge_policy("log", MergePolicy::ShallowTable)
+}
+
+#[test]
+fn unresolved_preservation_is_independent_of_runtime_deferral() {
+    let source = ConfigSource::string(
+        "root",
+        "unknown = '{{ missing }}'\nknown = '{{ vars.name }}'\nruntime = '{{ args_list.0 }}'\n[vars]\nname = 'ok'\n",
+    );
+    let options = LoadOptions::new()
+        .with_render_mode(RenderMode::MergeBeforeRender)
+        .defer("args_list");
+    let deferred_only = load_merged_sources_with(
+        [ConfigSource::string(
+            "runtime",
+            "value = '{{ args_list.0 }}'\n",
+        )],
+        &mut Engine::new(),
+        &Context::new(),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(
+        deferred_only.config["value"].as_str(),
+        Some("{{ args_list.0 }}")
+    );
+    let strict = load_merged_sources_with(
+        [source.clone()],
+        &mut Engine::new(),
+        &Context::new(),
+        &options,
+    );
+    assert!(matches!(strict, Err(teravars::Error::Render(_))));
+    let kept = load_merged_sources_with(
+        [source],
+        &mut Engine::new(),
+        &Context::new(),
+        &options.preserve_unresolved(true),
+    )
+    .unwrap();
+    assert_eq!(kept.config["unknown"].as_str(), Some("{{ missing }}"));
+    assert_eq!(kept.config["known"].as_str(), Some("ok"));
+    assert_eq!(kept.config["runtime"].as_str(), Some("{{ args_list.0 }}"));
 }
 
 #[test]

@@ -281,6 +281,8 @@ pub struct LoadDiagnostic {
     pub location: SourceLocation,
     pub included_from: Vec<SourceLocation>,
     pub kind: DiagnosticKind,
+    /// Whether the loader discarded the failed root and continued.
+    pub recovered: bool,
 }
 
 /// Partial result of a load, including text from unsuccessful TOML parses.
@@ -289,6 +291,8 @@ pub struct LoadDiagnostic {
 pub struct LoadReport {
     pub rendered: RenderedConfig,
     pub diagnostics: Vec<LoadDiagnostic>,
+    /// Fatal load error, if any. Recovered failures appear only in diagnostics.
+    pub error: Option<Error>,
 }
 
 pub fn load_merged_report<'a, S: Into<ConfigSource<'a>>>(
@@ -309,12 +313,21 @@ pub fn load_merged_report<'a, S: Into<ConfigSource<'a>>>(
     );
     match result {
         Ok(merged) => report.rendered.merged = merged,
-        Err(err) if report.diagnostics.is_empty() => report.diagnostics.push(LoadDiagnostic {
-            location: SourceLocation::new(SourceId::Name("<merged config>".into()), "", None),
-            included_from: Vec::new(),
-            kind: DiagnosticKind::Other(err),
-        }),
-        Err(_) => {}
+        Err(err) => {
+            if report.diagnostics.iter().all(|d| d.recovered) {
+                report.diagnostics.push(LoadDiagnostic {
+                    location: SourceLocation::new(
+                        SourceId::Name("<merged config>".into()),
+                        "",
+                        None,
+                    ),
+                    included_from: Vec::new(),
+                    kind: DiagnosticKind::Other(Error::Extract(err.to_string())),
+                    recovered: false,
+                });
+            }
+            report.error = Some(err);
+        }
     }
     report
 }
@@ -555,6 +568,7 @@ fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
 
     for source in sources {
         let source = source.into();
+        let before = state.diagnostics.len();
         let snapshot = options.recover().then(|| {
             (
                 state.vars.clone(),
@@ -571,6 +585,9 @@ fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
             &mut state,
         ) {
             if let Some((vars, config, visited)) = snapshot {
+                for diagnostic in &mut state.diagnostics[before..] {
+                    diagnostic.recovered = true;
+                }
                 state.vars = vars;
                 state.config = config;
                 state.visited = visited;
@@ -632,6 +649,7 @@ fn load_source_recursive(
                 location: SourceLocation::new(id, "", None),
                 included_from: state.ancestry.clone(),
                 kind: DiagnosticKind::Other(Error::Extract(err.to_string())),
+                recovered: false,
             });
         }
     }
@@ -718,6 +736,7 @@ fn load_source_inner(
             location: SourceLocation::new(source_id.clone(), &raw, Some(span)),
             included_from: state.ancestry.clone(),
             kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+            recovered: false,
         });
         err
     })?;
@@ -749,6 +768,7 @@ fn load_source_inner(
                 ),
                 included_from: state.ancestry.clone(),
                 kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
+                recovered: false,
             });
         })?;
         rendered_paths.push(rendered_inc);
@@ -790,6 +810,7 @@ fn load_source_inner(
                 location: SourceLocation::new(source_id.clone(), raw, e.span()),
                 included_from: state.ancestry.clone(),
                 kind: DiagnosticKind::SourceToml(e),
+                recovered: false,
             });
             Error::Extract(format!("{source_id}: {message}"))
         })?;
@@ -858,6 +879,7 @@ fn load_source_inner(
                 location,
                 included_from: state.ancestry.clone(),
                 kind: DiagnosticKind::RenderedToml(e),
+                recovered: false,
             });
             if let Some(sources) = &mut state.rendered_sources {
                 let restored = deferred.restore_invalid_rendered(

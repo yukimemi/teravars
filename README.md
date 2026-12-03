@@ -333,6 +333,7 @@ use teravars::{LoadOptions, MergePolicy, RenderMode};
 let mut options = LoadOptions::new()
     .default_merge_policy(MergePolicy::Replace)
     .with_render_mode(RenderMode::MergeBeforeRender)
+    .preserve_unresolved(true)
     .recover_errors(true)
     .defer("args")
     .defer("args_list")
@@ -358,16 +359,18 @@ enabled, failed roots do not contribute to merged tables. Diagnostics carry
 source identity, byte spans and one-based line/column where available, plus
 the include ancestry from outermost to innermost. Rendered parse locations
 refer to the text before deferred marker restoration.
+`report.error` identifies a fatal failure; diagnostics marked `recovered`
+belong to discarded roots and do not by themselves mean the load failed.
 
 Merge-before-render requires parseable TOML before templating: string values
 can contain template control blocks, but document-level Tera blocks and
 templated keys/headers are not supported. There is no per-source rendered
 text in this mode, because only final merged values are rendered. Raw vars
-remain in `merged.config["vars"]`; missing expressions and entire values
-containing configured runtime names/functions are retained, not partially
-evaluated. This preserves Tera 1 launch-time syntax such as `args_list.0`
-for a consumer's own runtime engine; it does not make Tera 2 evaluate Tera 1
-syntax.
+remain in `merged.config["vars"]`; with `preserve_unresolved(true)`, strings
+that fail rendering are retained. Explicitly deferred runtime names/functions
+are retained independently, not partially evaluated. This preserves Tera 1
+launch-time syntax such as `args_list.0` for a consumer's own runtime engine;
+it does not make Tera 2 evaluate Tera 1 syntax.
 
 ## Cargo features
 

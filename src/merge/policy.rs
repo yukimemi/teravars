@@ -72,7 +72,8 @@ pub enum RenderMode {
     PerSource,
     /// Parse and merge TOML first, then render decoded string values against the
     /// final variable context. Raw `[vars]` is retained in the configuration;
-    /// unresolved and explicitly deferred string templates survive unchanged.
+    /// explicitly deferred string templates survive unchanged. Failed renders
+    /// are retained only with `LoadOptions::preserve_unresolved(true)`.
     /// Document-level templates (e.g. statements generating table headers) are
     /// not supported in this mode: source documents must be valid TOML.
     MergeBeforeRender,

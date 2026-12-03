@@ -26,6 +26,7 @@ pub struct LoadOptions {
     vars_scope: VarsScope,
     render_mode: RenderMode,
     recover: bool,
+    preserve_unresolved: bool,
 }
 
 impl LoadOptions {
@@ -78,6 +79,13 @@ impl LoadOptions {
     /// load report.
     pub fn recover_errors(mut self, recover: bool) -> Self {
         self.recover = recover;
+        self
+    }
+
+    /// Keep strings whose rendering fails in merge-before-render mode.
+    /// Independent of explicitly deferred runtime names and functions.
+    pub fn preserve_unresolved(mut self, preserve: bool) -> Self {
+        self.preserve_unresolved = preserve;
         self
     }
 
@@ -192,46 +200,52 @@ impl LoadOptions {
         // bindings. The separate returned vars table is resolved best-effort.
         for (key, value) in config {
             if key != "vars" {
-                self.render_value(value, engine, &ctx);
+                self.render_value(value, engine, &ctx)?;
             }
         }
         let raw = resolved.clone();
-        if crate::vars::resolve_with_renderer(
+        let result = crate::vars::resolve_with_renderer(
             &mut resolved,
             extra_ctx,
             crate::vars::DEFAULT_MAX_RESOLVE_ITERATIONS,
             |s, ctx, _| {
                 Ok(self
-                    .render_string(s, engine, ctx)
+                    .render_string(s, engine, ctx)?
                     .unwrap_or_else(|| s.to_owned()))
             },
-        )
-        .is_err()
-        {
+        );
+        if self.preserve_unresolved && result.is_err() {
             return Ok(raw);
         }
+        result?;
         Ok(resolved)
     }
 
-    fn render_value(&self, value: &mut Value, engine: &mut crate::Engine, ctx: &tera::Context) {
+    fn render_value(
+        &self,
+        value: &mut Value,
+        engine: &mut crate::Engine,
+        ctx: &tera::Context,
+    ) -> Result<()> {
         match value {
             Value::String(s) => {
-                if let Some(rendered) = self.render_string(s, engine, ctx) {
+                if let Some(rendered) = self.render_string(s, engine, ctx)? {
                     *s = rendered;
                 }
             }
             Value::Table(table) => {
                 for (_, value) in table {
-                    self.render_value(value, engine, ctx);
+                    self.render_value(value, engine, ctx)?;
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.render_value(item, engine, ctx);
+                    self.render_value(item, engine, ctx)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn render_string(
@@ -239,14 +253,18 @@ impl LoadOptions {
         s: &str,
         engine: &mut crate::Engine,
         ctx: &tera::Context,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
         if !(s.contains("{{") || s.contains("{%") || s.contains("{#")) || self.runtime_template(s) {
-            return None;
+            return Ok(None);
         }
-        let rendered = engine.render(s, ctx).ok()?;
+        let rendered = match engine.render(s, ctx) {
+            Ok(rendered) => rendered,
+            Err(_) if self.preserve_unresolved => return Ok(None),
+            Err(err) => return Err(err),
+        };
         // Do not partially expand a mixed value whose runtime dependency
         // arrived indirectly through a variable.
-        (!self.runtime_template(&rendered)).then_some(rendered)
+        Ok((!self.runtime_template(&rendered)).then_some(rendered))
     }
 
     fn validate(&self) -> Result<()> {
