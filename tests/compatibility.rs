@@ -107,6 +107,41 @@ fn hard_linked_roots_are_duplicates() {
 }
 
 #[test]
+fn repeated_root_is_rejected_by_default() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root.toml");
+    fs::write(&root, "value = 1\n").unwrap();
+    assert!(matches!(
+        load_merged_with(
+            [root.clone(), root],
+            &mut Engine::new(),
+            &Context::new(),
+            &LoadOptions::new(),
+        ),
+        Err(Error::IncludeCycle { .. })
+    ));
+}
+
+#[test]
+fn duplicate_string_names_are_rejected_even_with_independent_roots() {
+    for independent in [false, true] {
+        let report = load_merged_report(
+            [
+                ConfigSource::string("duplicate.toml", "a = 1\n"),
+                ConfigSource::string("duplicate.toml", "b = 2\n"),
+            ],
+            &mut Engine::new(),
+            &Context::new(),
+            &LoadOptions::new().independent_roots(independent),
+        );
+        assert!(matches!(
+            report.error,
+            Some(Error::IncludeCycle { path }) if path == std::path::Path::new("duplicate.toml")
+        ));
+    }
+}
+
+#[test]
 fn invalid_render_retains_text_and_include_vars() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("root.toml");
@@ -375,4 +410,202 @@ fn final_render_failure_is_fatal_after_recovered_source_error() {
     assert_eq!(report.diagnostics.len(), 2);
     assert!(report.diagnostics[0].recovered);
     assert!(!report.diagnostics[1].recovered);
+}
+
+fn legacy_options() -> LoadOptions {
+    use teravars::{MergePolicy, RenderMode};
+    LoadOptions::new()
+        .with_render_mode(RenderMode::MergeBeforeRender)
+        .default_merge_policy(MergePolicy::Replace)
+        .merge_policy("apps", MergePolicy::AppendArray)
+        .merge_policy("vars", MergePolicy::ShallowTable)
+        .recover_errors(true)
+        .preserve_unresolved(true)
+        .defer("args")
+        .defer("args_list")
+        .defer_prefix("file_")
+        .defer_function("now")
+}
+
+#[test]
+fn shun_indirect_runtime_and_comment_only() {
+    let source = ConfigSource::string(
+        "config.toml",
+        r#"
+[vars]
+runtime = "{{ args }}"
+
+[[apps]]
+name = "literal {# comment #}"
+path = "prefix {{ vars.runtime }}"
+"#,
+    );
+    for (raw, comments) in [(false, false), (true, false), (false, true), (true, true)] {
+        let report = load_merged_report(
+            [source.clone()],
+            &mut Engine::new(),
+            &Context::new(),
+            &legacy_options()
+                .raw_vars_single_pass(raw)
+                .preserve_comment_only(comments),
+        );
+        assert!(report.error.is_none() && report.diagnostics.is_empty());
+        let merged = report.rendered.merged;
+        let app = &merged.config["apps"][0];
+        assert_eq!(
+            app["name"].as_str(),
+            Some(if comments {
+                "literal {# comment #}"
+            } else {
+                "literal "
+            })
+        );
+        assert_eq!(
+            app["path"].as_str(),
+            Some(if raw {
+                "prefix {{ args }}"
+            } else {
+                "prefix {{ vars.runtime }}"
+            })
+        );
+        assert_eq!(merged.vars["runtime"].as_str(), Some("{{ args }}"));
+    }
+}
+
+#[test]
+fn shun_independent_hard_link_roots() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().join("config.toml");
+    let alias = dir.path().join("config.alias.toml");
+    fs::write(&base, "[[apps]]\nname = 'Tool'\npath = 'tool'\n").unwrap();
+    fs::hard_link(&base, &alias).unwrap();
+    let report = load_merged_report(
+        [base, alias],
+        &mut Engine::new(),
+        &Context::new(),
+        &legacy_options().independent_roots(true),
+    );
+    assert!(report.error.is_none() && report.diagnostics.is_empty());
+    let apps = report.rendered.merged.config["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 2);
+    assert!(apps.iter().all(|app| app["name"].as_str() == Some("Tool")));
+}
+
+#[test]
+fn independent_roots_keep_tree_duplicates_and_rollback() {
+    let dir = TempDir::new().unwrap();
+    let child = dir.path().join("child.toml");
+    fs::write(&child, "[[apps]]\nname = 'Tool'\n").unwrap();
+    fs::hard_link(&child, dir.path().join("alias.toml")).unwrap();
+    let first = dir.path().join("first.toml");
+    let bad = dir.path().join("bad.toml");
+    let cycle = dir.path().join("cycle.toml");
+    let hard_cycle = dir.path().join("hard-cycle.toml");
+    fs::write(&first, "include = ['child.toml']").unwrap();
+    fs::write(&bad, "include = ['child.toml', 'alias.toml']").unwrap();
+    fs::write(&cycle, "include = ['cycle.toml']").unwrap();
+    fs::write(&hard_cycle, "include = ['cycle-alias.toml']").unwrap();
+    fs::hard_link(&hard_cycle, dir.path().join("cycle-alias.toml")).unwrap();
+    let report = load_merged_report(
+        [first.clone(), bad, cycle, hard_cycle, first],
+        &mut Engine::new(),
+        &Context::new(),
+        &legacy_options().independent_roots(true),
+    );
+    assert!(report.error.is_none());
+    assert_eq!(report.diagnostics.len(), 3);
+    assert!(report.diagnostics.iter().all(|d| d.recovered));
+    assert_eq!(
+        report.rendered.merged.config["apps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn single_pass_uses_final_raw_vars_and_preserves_direct_runtime() {
+    let report = load_merged_report(
+        [
+            ConfigSource::string(
+                "base",
+                r#"
+indirect = "{{ vars.runtime }} {{ vars.label }}"
+direct = "{{ args }} {{ vars.label }}"
+chain = "{{ vars.chain }}"
+plain = "{{ vars.label }}"
+[vars]
+runtime = "{{ args_list.0 }}"
+label = "old"
+chain = "{{ vars.label }}"
+"#,
+            ),
+            ConfigSource::string("local", "[vars]\nlabel = 'new'"),
+        ],
+        &mut Engine::new(),
+        &Context::new(),
+        &legacy_options().raw_vars_single_pass(true),
+    );
+    assert!(report.error.is_none() && report.diagnostics.is_empty());
+    let merged = report.rendered.merged;
+    assert_eq!(
+        merged.config["indirect"].as_str(),
+        Some("{{ args_list.0 }} new")
+    );
+    assert_eq!(
+        merged.config["direct"].as_str(),
+        Some("{{ args }} {{ vars.label }}")
+    );
+    assert_eq!(merged.config["chain"].as_str(), Some("{{ vars.label }}"));
+    assert_eq!(merged.config["plain"].as_str(), Some("new"));
+    assert_eq!(merged.vars["chain"].as_str(), Some("{{ vars.label }}"));
+    assert_eq!(merged.vars, *merged.config["vars"].as_table().unwrap());
+}
+
+#[test]
+fn comment_preservation_distinguishes_real_tags() {
+    let report = load_merged_report(
+        [ConfigSource::string(
+            "base",
+            r#"
+literal = "before {# {{ missing }} {% if false %} #} after {# second #}"
+mixed = "before {# comment #}{{ vars.label }}"
+control = "{# comment #}{% if true %}yes{% endif %}"
+unterminated = "open {# x"
+raw = "{# {{ missing }} #} {% raw %}{{ q }}{% endraw %}"
+[vars]
+label = "value"
+"#,
+        )],
+        &mut Engine::new(),
+        &Context::new(),
+        &legacy_options().preserve_comment_only(true),
+    );
+    assert!(report.error.is_none() && report.diagnostics.is_empty());
+    let config = report.rendered.merged.config;
+    assert_eq!(
+        config["literal"].as_str(),
+        Some("before {# {{ missing }} {% if false %} #} after {# second #}")
+    );
+    assert_eq!(config["mixed"].as_str(), Some("before value"));
+    assert_eq!(config["control"].as_str(), Some("yes"));
+    assert_eq!(config["unterminated"].as_str(), Some("open {# x"));
+    assert_eq!(config["raw"].as_str(), Some(" {{ q }}"));
+}
+
+#[test]
+fn string_compatibility_options_require_merge_before_render() {
+    for options in [
+        LoadOptions::new().raw_vars_single_pass(true),
+        LoadOptions::new().preserve_comment_only(true),
+    ] {
+        let report = load_merged_report(
+            [ConfigSource::string("base", "value = 1")],
+            &mut Engine::new(),
+            &Context::new(),
+            &options,
+        );
+        assert!(matches!(report.error, Some(Error::Extract(_))));
+    }
 }

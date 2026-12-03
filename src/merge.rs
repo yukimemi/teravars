@@ -568,6 +568,10 @@ fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
 
     for source in sources {
         let source = source.into();
+        if options.has_independent_roots() {
+            state.visited.paths.clear();
+            state.visited.identities.clear();
+        }
         let before = state.diagnostics.len();
         let snapshot = options.recover().then(|| {
             (

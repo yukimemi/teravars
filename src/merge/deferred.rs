@@ -27,6 +27,9 @@ pub struct LoadOptions {
     render_mode: RenderMode,
     recover: bool,
     preserve_unresolved: bool,
+    independent_roots: bool,
+    raw_vars_single_pass: bool,
+    preserve_comment_only: bool,
 }
 
 impl LoadOptions {
@@ -87,6 +90,33 @@ impl LoadOptions {
     pub fn preserve_unresolved(mut self, preserve: bool) -> Self {
         self.preserve_unresolved = preserve;
         self
+    }
+
+    /// Track filesystem duplicates separately for each top-level source.
+    /// Shared includes contribute again across roots; duplicates and cycles
+    /// within one root's include tree remain errors. Named sources remain unique.
+    pub fn independent_roots(mut self, independent: bool) -> Self {
+        self.independent_roots = independent;
+        self
+    }
+
+    /// In merge-before-render mode, return final raw vars and expand other
+    /// values once against them, even if expansion introduces runtime tags.
+    /// Direct runtime templates remain untouched; chains expand only one step.
+    pub fn raw_vars_single_pass(mut self, enabled: bool) -> Self {
+        self.raw_vars_single_pass = enabled;
+        self
+    }
+
+    /// In merge-before-render mode, preserve strings containing only Tera
+    /// comments and literal text. Mixed output/control templates still render.
+    pub fn preserve_comment_only(mut self, preserve: bool) -> Self {
+        self.preserve_comment_only = preserve;
+        self
+    }
+
+    pub(super) fn has_independent_roots(&self) -> bool {
+        self.independent_roots
     }
 
     pub(super) fn vars_scope(&self) -> VarsScope {
@@ -203,6 +233,9 @@ impl LoadOptions {
                 self.render_value(value, engine, &ctx)?;
             }
         }
+        if self.raw_vars_single_pass {
+            return Ok(resolved);
+        }
         let raw = resolved.clone();
         let result = crate::vars::resolve_with_renderer(
             &mut resolved,
@@ -254,7 +287,10 @@ impl LoadOptions {
         engine: &mut crate::Engine,
         ctx: &tera::Context,
     ) -> Result<Option<String>> {
-        if !(s.contains("{{") || s.contains("{%") || s.contains("{#")) || self.runtime_template(s) {
+        if !(s.contains("{{") || s.contains("{%") || s.contains("{#"))
+            || self.runtime_template(s)
+            || (self.preserve_comment_only && comment_only(s))
+        {
             return Ok(None);
         }
         let rendered = match engine.render(s, ctx) {
@@ -264,7 +300,7 @@ impl LoadOptions {
         };
         // Do not partially expand a mixed value whose runtime dependency
         // arrived indirectly through a variable.
-        Ok((!self.runtime_template(&rendered)).then_some(rendered))
+        Ok((self.raw_vars_single_pass || !self.runtime_template(&rendered)).then_some(rendered))
     }
 
     fn validate(&self) -> Result<()> {
@@ -290,12 +326,40 @@ impl LoadOptions {
                 "deferred functions require MergeBeforeRender mode".into(),
             ));
         }
+        if (self.raw_vars_single_pass || self.preserve_comment_only)
+            && self.render_mode != RenderMode::MergeBeforeRender
+        {
+            return Err(Error::Extract(
+                "raw_vars_single_pass and preserve_comment_only require MergeBeforeRender mode"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
     fn matches(&self, name: &str) -> bool {
         self.names.contains(name) || self.prefixes.iter().any(|p| name.starts_with(p))
     }
+}
+
+fn comment_only(mut text: &str) -> bool {
+    let mut found = false;
+    while let Some(start) = text.find('{') {
+        let tail = &text[start..];
+        if tail.starts_with("{{") || tail.starts_with("{%") {
+            return false;
+        }
+        if let Some(body) = tail.strip_prefix("{#") {
+            let Some(end) = tera_tag_end(body, b"#}") else {
+                return false;
+            };
+            found = true;
+            text = &body[end..];
+        } else {
+            text = &tail[1..];
+        }
+    }
+    found
 }
 
 const MARKER_END: char = '\u{e001}';
