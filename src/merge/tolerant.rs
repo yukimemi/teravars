@@ -1,0 +1,504 @@
+//! Assignment-level `[vars]` extraction for documents that are not valid TOML
+//! until Tera has rendered them.
+//!
+//! [`crate::extract_vars`] parses the whole `[vars]` section at once, so one
+//! malformed line, a declaration inside a Tera block or an unquoted template
+//! value (`port = {{ vars.base }}`) loses every var. This extractor reads the
+//! document one assignment at a time instead:
+//!
+//! - Tera control tags between statements are ignored, so declarations inside
+//!   conditional blocks supply load-time bindings. The candidate set is a
+//!   superset of what any one render produces; a later declaration of a key
+//!   wins. The rendered document stays authoritative for the merged result.
+//! - A value containing template syntax outside a TOML string is kept as its
+//!   template text, rendered by the normal vars resolution, and re-typed from
+//!   the rendered text ([`typed_value`]).
+//! - Each statement that is not valid TOML is skipped and reported with its
+//!   byte span, so valid siblings and inherited vars are retained.
+
+use std::ops::Range;
+
+use toml::{Table, Value};
+
+use crate::comments::{comment_ranges, tera_tag_end};
+
+pub(super) struct Extracted {
+    pub(super) vars: Table,
+    /// Paths (below `vars`) whose candidate is an unrendered template.
+    pub(super) typed: Vec<Vec<String>>,
+    /// Malformed statements. Spans index the text given to [`extract`].
+    pub(super) errors: Vec<(toml::de::Error, Range<usize>)>,
+}
+
+enum Target {
+    Root,
+    Vars(Vec<String>),
+    Skip,
+}
+
+pub(super) fn extract(text: &str) -> Extracted {
+    let mut blank = text.as_bytes().to_vec();
+    for range in comment_ranges(text) {
+        blank[range].fill(b' ');
+    }
+    let blank = String::from_utf8(blank).expect("comments are blanked as whole characters");
+    let mut out = Extracted {
+        vars: Table::new(),
+        typed: Vec::new(),
+        errors: Vec::new(),
+    };
+    let b = blank.as_bytes();
+    let mut target = Target::Root;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if b[i] == b'{' && matches!(b.get(i + 1), Some(b'%' | b'#' | b'{')) {
+            i = tag_end(&blank, i).unwrap_or(b.len());
+        } else if b[i] == b'[' {
+            let end = blank[i..].find('\n').map_or(b.len(), |n| i + n);
+            header(&blank, i..end, &mut target, &mut out);
+            i = end;
+        } else {
+            let end = statement_end(&blank, i);
+            assignment(&blank, i..end, &target, &mut out);
+            i = end;
+        }
+    }
+    out
+}
+
+/// End (exclusive) of the Tera tag opening at `start`.
+fn tag_end(text: &str, start: usize) -> Option<usize> {
+    let tail = &text[start..];
+    if let Some(comment) = tail.strip_prefix("{#") {
+        return comment.find("#}").map(|n| start + 2 + n + 2);
+    }
+    let close: &[u8] = if tail.starts_with("{{") { b"}}" } else { b"%}" };
+    tera_tag_end(&tail[2..], close).map(|n| start + 2 + n)
+}
+
+/// End (exclusive) of the TOML string opening at `i`; unterminated strings
+/// stop at the end of their line (multi-line ones run to the end).
+fn string_end(text: &str, i: usize) -> usize {
+    let b = text.as_bytes();
+    let quote = b[i];
+    let basic = quote == b'"';
+    let multi = b[i..].starts_with(&[quote; 3]);
+    let mut j = i + if multi { 3 } else { 1 };
+    while j < b.len() {
+        match b[j] {
+            b'\\' if basic => j += 2,
+            c if c == quote && !multi => return j + 1,
+            c if c == quote => {
+                // A closing run may carry up to two content quotes before it.
+                let run = b[j..].iter().take_while(|c| **c == quote).count();
+                if run >= 3 {
+                    return j + run.min(5);
+                }
+                j += run;
+            }
+            b'\n' if !multi => return j,
+            _ => j += 1,
+        }
+    }
+    b.len()
+}
+
+/// End (exclusive) of the assignment starting at `start`: the first newline
+/// outside strings, Tera tags and brackets.
+fn statement_end(text: &str, start: usize) -> usize {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => i = string_end(text, i),
+            b'{' if matches!(b.get(i + 1), Some(b'%' | b'#' | b'{')) => {
+                i = tag_end(text, i).unwrap_or(b.len());
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'\n' if depth == 0 => return i,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+fn parse(text: &str, span: &Range<usize>) -> Result<Table, (toml::de::Error, Range<usize>)> {
+    text.parse::<Table>().map_err(|_| {
+        // Re-parse at the statement's own offset so the error span indexes
+        // the whole document.
+        let padded = format!("{}{text}", " ".repeat(span.start));
+        let err = padded.parse::<Table>().expect_err("statement is invalid");
+        (err, span.clone())
+    })
+}
+
+fn header(text: &str, span: Range<usize>, target: &mut Target, out: &mut Extracted) {
+    let source = text[span.clone()].trim_end();
+    let array = source.starts_with("[[");
+    let table = match parse(source, &span) {
+        Ok(table) => table,
+        Err(err) => {
+            out.errors.push(err);
+            *target = Target::Skip;
+            return;
+        }
+    };
+    let mut path = Vec::new();
+    let mut current = &table;
+    while let Some((key, value)) = current.iter().next() {
+        path.push(key.clone());
+        match value {
+            Value::Table(t) => current = t,
+            Value::Array(items) => match items.first() {
+                Some(Value::Table(t)) => current = t,
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    if path.first().map(String::as_str) != Some("vars") {
+        *target = Target::Skip;
+        return;
+    }
+    path.remove(0);
+    if array {
+        let Some((last, parent)) = path.split_last() else {
+            *target = Target::Skip;
+            return;
+        };
+        if let Some(table) = descend(&mut out.vars, parent) {
+            match table
+                .entry(last.clone())
+                .or_insert_with(|| Value::Array(Vec::new()))
+            {
+                Value::Array(items) => items.push(Value::Table(Table::new())),
+                other => *other = Value::Array(vec![Value::Table(Table::new())]),
+            }
+        }
+    } else {
+        descend(&mut out.vars, &path);
+    }
+    *target = Target::Vars(path);
+}
+
+/// The table at `path`, creating it; arrays of tables yield their last element.
+fn descend<'a>(root: &'a mut Table, path: &[String]) -> Option<&'a mut Table> {
+    let mut current = root;
+    for key in path {
+        let entry = current
+            .entry(key.clone())
+            .or_insert_with(|| Value::Table(Table::new()));
+        if !matches!(entry, Value::Table(_) | Value::Array(_)) {
+            *entry = Value::Table(Table::new());
+        }
+        current = match entry {
+            Value::Table(t) => t,
+            Value::Array(items) => match items.last_mut() {
+                Some(Value::Table(t)) => t,
+                _ => return None,
+            },
+            _ => unreachable!(),
+        };
+    }
+    Some(current)
+}
+
+fn overlay(base: &mut Table, new: Table) {
+    for (key, value) in new {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Table(b)), Value::Table(n)) => overlay(b, n),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// The key of `statement` up to its first `=` outside quotes.
+fn split_key(statement: &str) -> Option<usize> {
+    let b = statement.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => i = string_end(statement, i),
+            b'=' => return Some(i),
+            b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// `rhs` with control tags and comments outside strings blanked, and whether
+/// an expression tag (`{{ }}`) or any control tag appears outside strings.
+fn scan_value(rhs: &str) -> (String, bool, bool) {
+    let b = rhs.as_bytes();
+    let mut clean = String::with_capacity(rhs.len());
+    let (mut expr, mut control) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let end = string_end(rhs, i);
+                clean.push_str(&rhs[i..end]);
+                i = end;
+            }
+            b'{' if matches!(b.get(i + 1), Some(b'%' | b'#' | b'{')) => {
+                let end = tag_end(rhs, i).unwrap_or(b.len());
+                if b[i + 1] == b'{' {
+                    expr = true;
+                    clean.push_str(&rhs[i..end]);
+                } else {
+                    control = true;
+                    clean.extend(
+                        rhs[i..end]
+                            .chars()
+                            .map(|c| if c == '\n' { '\n' } else { ' ' }),
+                    );
+                }
+                i = end;
+            }
+            _ => {
+                let len = rhs[i..].chars().next().map_or(1, char::len_utf8);
+                clean.push_str(&rhs[i..i + len]);
+                i += len;
+            }
+        }
+    }
+    (clean, expr, control)
+}
+
+fn assignment(text: &str, span: Range<usize>, target: &Target, out: &mut Extracted) {
+    if matches!(target, Target::Skip) {
+        return;
+    }
+    let statement = &text[span.clone()];
+    let Some(eq) = split_key(statement) else {
+        if !statement.trim().is_empty() && relevant(statement, target) {
+            let err = parse(statement, &span).expect_err("key without a value is invalid");
+            out.errors.push(err);
+        }
+        return;
+    };
+    if !relevant(statement, target) {
+        return;
+    }
+    let key = &statement[..eq];
+    let rhs = &statement[eq + 1..];
+    let (clean, expr, control) = scan_value(rhs);
+    let valid_clean = !expr && format!("v = {clean}").parse::<Table>().is_ok();
+    let templated = expr || (control && !valid_clean);
+    let parsed = if templated {
+        // Only the key has to be valid now; the value is typed once rendered.
+        let probe = format!("{key}= 0\n");
+        match parse(&probe, &span) {
+            Ok(table) => {
+                let mut path = Vec::new();
+                let mut value = Value::String(rhs.trim().to_owned());
+                let mut shape = Value::Table(table);
+                while let Value::Table(t) = shape {
+                    let Some((k, v)) = t.into_iter().next() else {
+                        break;
+                    };
+                    path.push(k);
+                    shape = v;
+                }
+                let leaf = path.clone();
+                for key in path.iter().rev() {
+                    value = Value::Table(Table::from_iter([(key.clone(), value)]));
+                }
+                let Value::Table(table) = value else {
+                    return;
+                };
+                let typed: Vec<String> = match target {
+                    Target::Vars(base) => base.iter().cloned().chain(leaf).collect(),
+                    _ => leaf.into_iter().skip(1).collect(),
+                };
+                if !typed.is_empty() {
+                    out.typed.push(typed);
+                }
+                table
+            }
+            Err(err) => {
+                out.errors.push(err);
+                return;
+            }
+        }
+    } else {
+        match parse(&format!("{key}={clean}"), &span) {
+            Ok(table) => table,
+            Err(err) => {
+                out.errors.push(err);
+                return;
+            }
+        }
+    };
+    match target {
+        Target::Vars(path) => {
+            if let Some(table) = descend(&mut out.vars, path) {
+                overlay(table, parsed);
+            }
+        }
+        Target::Root => {
+            if let Some(Value::Table(vars)) = parsed
+                .into_iter()
+                .find_map(|(k, v)| (k == "vars").then_some(v))
+            {
+                overlay(&mut out.vars, vars);
+            }
+        }
+        Target::Skip => {}
+    }
+}
+
+/// At the document root only `vars…` assignments matter.
+fn relevant(statement: &str, target: &Target) -> bool {
+    if !matches!(target, Target::Root) {
+        return true;
+    }
+    let key = statement.trim_start();
+    ["vars", "\"vars\"", "'vars'"].iter().any(|name| {
+        key.strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with(['.', '=']))
+    })
+}
+
+/// Re-type a rendered template candidate from its rendered text.
+pub(super) fn typed_value(rendered: &str) -> Option<Value> {
+    let mut table = format!("v = {rendered}").parse::<Table>().ok()?;
+    table.remove("v")
+}
+
+/// Replace rendered template candidates by their typed value.
+pub(super) fn retype(vars: &mut Table, paths: &[Vec<String>]) {
+    fn at(table: &mut Table, path: &[String]) {
+        match path {
+            [] => {}
+            [last] => {
+                if let Some(Value::String(text)) = table.get(last)
+                    && let Some(value) = typed_value(text)
+                {
+                    table.insert(last.clone(), value);
+                }
+            }
+            [head, rest @ ..] => match table.get_mut(head) {
+                Some(Value::Table(t)) => at(t, rest),
+                Some(Value::Array(items)) => {
+                    if let Some(Value::Table(t)) = items.last_mut() {
+                        at(t, rest);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    for path in paths {
+        at(vars, path);
+    }
+}
+
+/// `text` with Tera comments outside TOML strings replaced by spaces of the
+/// same length, so a value can be parsed as TOML with offsets intact.
+pub(super) fn blank_tera_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("{#") {
+        return text.into();
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let end = string_end(text, i);
+                out.push_str(&text[i..end]);
+                i = end;
+            }
+            b'{' if b.get(i + 1) == Some(&b'#') => {
+                let end = tag_end(text, i).unwrap_or(b.len());
+                out.extend(
+                    text[i..end]
+                        .chars()
+                        .map(|c| if c == '\n' { '\n' } else { ' ' }),
+                );
+                i = end;
+            }
+            _ => {
+                let len = text[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[i..i + len]);
+                i += len;
+            }
+        }
+    }
+    out.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_each_assignment_on_its_own() {
+        let text = concat!(
+            "# {{ nope }}\n",
+            "root = 1\n",
+            "vars.dotted = 'd'\n",
+            "[vars] # note\n",
+            "ok = 'fine'\n",
+            "bad = ???\n",
+            "port = {{ vars.base + 1 }}\n",
+            "pick = {% if a %}1{% else %}2{% endif %}\n",
+            "tail = 1 {% endif %}\n",
+            "{% if x %}\n",
+            "[vars.nested]\n",
+            "cond = \"\"\"a\n[b]\n\"\"\"\n",
+            "{% endif %}\n",
+            "[other]\n",
+            "ignored = ???\n",
+        );
+        let out = extract(text);
+        assert_eq!(out.vars["dotted"].as_str(), Some("d"));
+        assert_eq!(out.vars["ok"].as_str(), Some("fine"));
+        assert_eq!(out.vars["nested"]["cond"].as_str(), Some("a\n[b]\n"));
+        assert_eq!(out.vars["port"].as_str(), Some("{{ vars.base + 1 }}"));
+        assert_eq!(
+            out.vars["pick"].as_str(),
+            Some("{% if a %}1{% else %}2{% endif %}")
+        );
+        assert_eq!(out.vars["tail"].as_integer(), Some(1));
+        assert!(!out.vars.contains_key("bad") && !out.vars.contains_key("ignored"));
+        assert_eq!(out.typed, [vec!["port"], vec!["pick"]]);
+        assert_eq!(out.errors.len(), 1);
+        let (err, span) = &out.errors[0];
+        assert_eq!(&text[span.clone()], "bad = ???");
+        assert_eq!(err.span().map(|s| s.start), Some(span.start + 6));
+    }
+
+    #[test]
+    fn typed_values_follow_rendered_text() {
+        assert_eq!(typed_value("8001"), Some(Value::Integer(8001)));
+        assert_eq!(typed_value("true"), Some(Value::Boolean(true)));
+        assert_eq!(typed_value("bare"), None);
+        let mut vars: Table = "a = '1'\nb = 'x'\n[t]\nc = '[1, 2]'\n".parse().unwrap();
+        retype(
+            &mut vars,
+            &[
+                vec!["a".into()],
+                vec!["b".into()],
+                vec!["t".into(), "c".into()],
+            ],
+        );
+        assert_eq!(vars["a"].as_integer(), Some(1));
+        assert_eq!(vars["b"].as_str(), Some("x"));
+        assert_eq!(vars["t"]["c"].as_array().map(Vec::len), Some(2));
+    }
+}

@@ -2,11 +2,14 @@
 //! Tera rendering and an `include = [...]` directive that lets a config file
 //! pull in other files before it is processed.
 
+mod capture;
 mod deferred;
 mod include;
+mod marks;
 mod policy;
 #[cfg(feature = "tera1-compat")]
 mod tera1;
+mod tolerant;
 pub use policy::*;
 
 use std::borrow::Cow;
@@ -25,6 +28,7 @@ use crate::vars::extract_vars;
 use deferred::Deferred;
 pub use deferred::LoadOptions;
 use include::extract_include_paths;
+use marks::CommentMarks;
 
 /// Identifies a loaded configuration source in diagnostics and
 /// [`RenderedSource`] entries.
@@ -742,7 +746,18 @@ fn load_source_inner(
     // whole load). Done once here so include detection, [vars] extraction
     // and the render below all see the same comment-free text; line numbers
     // are preserved, so error locations still line up with the source.
-    let raw = strip_toml_comments(&raw);
+    //
+    // With `preserve_comments`, each comment is instead swapped for an opaque
+    // comment of its own so the rendered text can get the originals back.
+    let original = raw;
+    let (raw, marks): (Cow<'_, str>, Option<CommentMarks>) = if state.options.comments_preserved() {
+        match CommentMarks::mark(&original)? {
+            Some((marked, marks)) => (Cow::Owned(marked), Some(marks)),
+            None => (Cow::Borrowed(&*original), None),
+        }
+    } else {
+        (strip_toml_comments(&original), None)
+    };
 
     let include_paths = extract_include_paths(&raw, &source_id).map_err(|err| {
         let (err, span) = match err {
@@ -750,7 +765,7 @@ fn load_source_inner(
             | include::IncludeScanError::Conflict(err, span) => (err, span),
         };
         state.diagnostics.push(LoadDiagnostic {
-            location: SourceLocation::new(source_id.clone(), &raw, Some(span)),
+            location: locate(&source_id, &original, &raw, &marks, Some(span)),
             included_from: state.ancestry.clone(),
             kind: DiagnosticKind::InvalidInclude(Error::Extract(err.to_string())),
             recovered: false,
@@ -781,9 +796,11 @@ fn load_source_inner(
             })();
             let (rendered_inc, inc_path) = resolved.inspect_err(|err: &Error| {
                 state.diagnostics.push(LoadDiagnostic {
-                    location: SourceLocation::new(
-                        source_id.clone(),
+                    location: locate(
+                        &source_id,
+                        &original,
                         &raw,
+                        &marks,
                         include_paths.value_span.clone(),
                     ),
                     included_from: state.ancestry.clone(),
@@ -795,9 +812,11 @@ fn load_source_inner(
             if let Some(inherited) = &inherited {
                 state.vars.clone_from(inherited);
             }
-            state.ancestry.push(SourceLocation::new(
-                source_id.clone(),
+            state.ancestry.push(locate(
+                &source_id,
+                &original,
                 &raw,
+                &marks,
                 include_paths.value_span.clone(),
             ));
             let mut child_contribution = None;
@@ -829,7 +848,12 @@ fn load_source_inner(
     includes_result?;
     let ambiguous_location = include_paths
         .ambiguous_span()
-        .map(|span| SourceLocation::new(source_id.clone(), &raw, Some(span)));
+        .map(|span| locate(&source_id, &original, &raw, &marks, Some(span)));
+    // Extract before the include assignment is rewritten, so spans of
+    // tolerated vars errors still index the (marked) source.
+    let tolerated = (state.options.tolerates_vars()
+        && state.options.render_mode() == RenderMode::PerSource)
+        .then(|| tolerant::extract(&raw));
     let rewritten = include_paths.replacement(&raw, &rendered_paths);
     let raw = rewritten.as_deref().unwrap_or(&raw);
     if state.options.render_mode() == RenderMode::MergeBeforeRender {
@@ -871,10 +895,13 @@ fn load_source_inner(
     } else {
         raw
     };
-    let file_vars = extract_vars(raw).map_err(|e| match e {
-        Error::Extract(msg) => Error::Extract(format!("{source_id}: {msg}")),
-        other => other,
-    })?;
+    let file_vars = match &tolerated {
+        Some(extracted) => extracted.vars.clone(),
+        None => extract_vars(raw).map_err(|e| match e {
+            Error::Extract(msg) => Error::Extract(format!("{source_id}: {msg}")),
+            other => other,
+        })?,
+    };
 
     let mut resolution_vars = state.vars.clone();
     if !file_vars.is_empty() {
@@ -894,6 +921,9 @@ fn load_source_inner(
         true,
         classified.as_ref(),
     )?;
+    if let Some(extracted) = &tolerated {
+        tolerant::retype(&mut resolution_vars, &extracted.typed);
+    }
 
     let mut ctx = extra_ctx.clone();
     ctx.insert("vars", &resolution_vars);
@@ -908,19 +938,46 @@ fn load_source_inner(
     let mut parsed = match rendered.parse::<Table>() {
         Ok(parsed) => parsed,
         Err(e) => {
-            let location = SourceLocation::new(source_id.clone(), &rendered, e.span()).rendered();
             let message = e.to_string();
+            let mut location =
+                SourceLocation::new(source_id.clone(), &rendered, e.span()).rendered();
+            let mut kind = DiagnosticKind::RenderedToml(e);
+            // With the opt-in modes, diagnostics index the returned text.
+            let precise = state.options.comments_preserved() || state.options.tolerates_vars();
+            let restored = if precise || state.rendered_sources.is_some() {
+                let restored = deferred.restore_invalid_rendered(rendered, emissions.as_ref())?;
+                Some(match &marks {
+                    Some(marks) => marks.restore(&restored)?,
+                    None => restored,
+                })
+            } else {
+                None
+            };
+            if precise
+                && let Some(restored) = &restored
+                && let Err(again) = restored.parse::<Table>()
+            {
+                location =
+                    SourceLocation::new(source_id.clone(), restored, again.span()).rendered();
+                kind = DiagnosticKind::RenderedToml(again);
+            }
+            if let Some(extracted) = tolerated {
+                for (err, span) in extracted.errors {
+                    state.diagnostics.push(LoadDiagnostic {
+                        location: locate(&source_id, &original, raw, &marks, Some(span)),
+                        included_from: state.ancestry.clone(),
+                        kind: DiagnosticKind::SourceToml(err),
+                        recovered: true,
+                    });
+                }
+            }
             state.diagnostics.push(LoadDiagnostic {
                 location,
                 included_from: state.ancestry.clone(),
-                kind: DiagnosticKind::RenderedToml(e),
+                kind,
                 recovered: false,
             });
-            if let Some(sources) = &mut state.rendered_sources {
-                let restored = deferred.restore_invalid_rendered(
-                    rendered,
-                    emissions.as_ref().map(|e| e.prefix.as_str()),
-                )?;
+            if let (Some(sources), Some(restored)) = (&mut state.rendered_sources, restored) {
                 sources.push(RenderedSource {
                     id: source_id.clone(),
                     is_root,
@@ -943,7 +1000,11 @@ fn load_source_inner(
 
     if let Some(sources) = &mut state.rendered_sources {
         let rendered = deferred
-            .restore_rendered(rendered, emissions.as_ref().map(|e| e.prefix.as_str()))
+            .restore_rendered(rendered, emissions.as_ref())
+            .and_then(|rendered| match &marks {
+                Some(marks) => marks.restore(&rendered),
+                None => Ok(rendered),
+            })
             .map_err(|e| Error::Render(format!("{source_id}: {}", error_msg(&e))))?;
         sources.push(RenderedSource {
             id: source_id,
@@ -965,6 +1026,26 @@ fn load_source_inner(
     state.options.merge_tables(&mut state.config, parsed);
 
     Ok(())
+}
+
+/// Location of `span`, an offset range into the loaded (comment-stripped or
+/// comment-marked) text, in the coordinates diagnostics promise: the original
+/// text when comments are preserved, the stripped text otherwise.
+fn locate(
+    id: &SourceId,
+    original: &str,
+    raw: &str,
+    marks: &Option<CommentMarks>,
+    span: Option<std::ops::Range<usize>>,
+) -> SourceLocation {
+    match marks {
+        Some(marks) => SourceLocation::new(
+            id.clone(),
+            original,
+            span.map(|span| marks.original_span(span)),
+        ),
+        None => SourceLocation::new(id.clone(), raw, span),
+    }
 }
 
 fn record_ambiguous_include(
@@ -1018,7 +1099,12 @@ fn resolve_include_path(
     rendered_include: &str,
 ) -> Result<PathBuf> {
     let home;
-    let rendered_include = if let Some(rest) = rendered_include.strip_prefix("~/") {
+    let home_relative = rendered_include.strip_prefix("~/").or_else(|| {
+        cfg!(windows)
+            .then(|| rendered_include.strip_prefix("~\\"))
+            .flatten()
+    });
+    let rendered_include = if let Some(rest) = home_relative {
         home = dirs::home_dir()
             .ok_or_else(|| Error::Extract(format!("{source_id}: cannot determine home directory")))?
             .join(rest);

@@ -259,7 +259,8 @@ pub(super) fn extract_include_paths(
         let raw = &text[span.clone()];
         let value = raw.trim_matches([' ', '\t', '\r', '\n']);
         let start = span.start + raw.len() - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-        let paths = ValueDeserializer::parse(value)
+        let blanked = super::tolerant::blank_tera_comments(value);
+        let paths = ValueDeserializer::parse(&blanked)
             .and_then(Vec::<String>::deserialize)
             .map_err(|err| {
                 IncludeScanError::Invalid(invalid(source, name, err), start..start + value.len())
