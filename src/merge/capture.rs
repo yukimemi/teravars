@@ -35,9 +35,8 @@ pub(super) struct Capture {
 const LOOP: &str = "loop";
 
 impl Capture {
-    /// Expression reading this reference, yielding `none` when it is not defined
-    /// at the point of emission so it falls through to the dispatch context.
-    /// Every step is checked: Tera cannot index into an undefined value.
+    /// Pair of presence and value, distinguishing an explicit null from an
+    /// absent reference. Every step is checked before indexing.
     pub(super) fn guarded(&self) -> String {
         let mut access = self.root.clone();
         // `loop` is no variable: only `loop.attribute` can be tested.
@@ -60,7 +59,10 @@ impl Capture {
             }
             defined.push(format!("{access} is defined"));
         }
-        format!("({access} if {} else none)", defined.join(" and "))
+        format!(
+            "([true, {access}] if {} else [false, none])",
+            defined.join(" and ")
+        )
     }
 }
 

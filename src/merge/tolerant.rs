@@ -559,9 +559,9 @@ pub(super) fn blank_tera_comments(text: &str) -> std::borrow::Cow<'_, str> {
             b'{' if b.get(i + 1) == Some(&b'#') => {
                 let end = tag_end(text, i).unwrap_or(b.len());
                 out.extend(
-                    text[i..end]
-                        .chars()
-                        .map(|c| if c == '\n' { '\n' } else { ' ' }),
+                    text.as_bytes()[i..end]
+                        .iter()
+                        .map(|&b| if b == b'\n' { '\n' } else { ' ' }),
                 );
                 i = end;
             }

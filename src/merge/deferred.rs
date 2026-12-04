@@ -900,7 +900,7 @@ impl<'a> Deferred<'a> {
                         let roots: Vec<&str> = refs
                             .iter()
                             .copied()
-                            .filter(|n| !self.options.matches(n))
+                            .filter(|n| !self.options.matches(n) || bound(n))
                             .collect();
                         let mut captures = static_captures(expression, &roots);
                         // A reference the scanner could not place is captured whole.
@@ -1126,8 +1126,15 @@ impl<'a> Deferred<'a> {
                 } else {
                     let mut values = Vec::with_capacity(captures.len());
                     for i in 0..captures.len() {
-                        let value: Option<tera::Value> = kwargs.get(&format!("c{i}"))?;
-                        values.push(value.filter(|v| !v.is_none() && !v.is_undefined()));
+                        let pair: tera::Value = kwargs.must_get(&format!("c{i}"))?;
+                        let pair = pair.as_array().ok_or_else(|| {
+                            tera::Error::message("invalid runtime binding capture")
+                        })?;
+                        values.push(if pair[0].as_bool() == Some(true) {
+                            Some(pair[1].clone())
+                        } else {
+                            None
+                        });
                     }
                     let mut defined = Vec::new();
                     for j in 0..roots(captures).len() {
