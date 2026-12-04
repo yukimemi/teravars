@@ -10,6 +10,7 @@ use toml_parser::Source as TomlSource;
 use toml_parser::lexer::TokenKind;
 
 use super::SourceId;
+use super::capture::{Capture, prelude, roots, static_captures, substitute_loop};
 use super::policy::{MergePolicy, RenderMode, VarsScope};
 use crate::comments::tera_tag_end;
 use crate::{Error, Result};
@@ -30,6 +31,9 @@ pub struct LoadOptions {
     independent_roots: bool,
     raw_vars_single_pass: bool,
     preserve_comment_only: bool,
+    preserve_comments: bool,
+    tolerant_vars: bool,
+    capture_bindings: bool,
 }
 
 impl LoadOptions {
@@ -113,6 +117,51 @@ impl LoadOptions {
     pub fn preserve_comment_only(mut self, preserve: bool) -> Self {
         self.preserve_comment_only = preserve;
         self
+    }
+
+    /// In per-source rendering, keep ordinary TOML comments in the rendered
+    /// text of each source, including embedded defaults. Comment text is never
+    /// evaluated as a template, and a comment inside a conditional block or a
+    /// loop is emitted exactly as often as the block is. The merged tables are
+    /// unaffected. Source-stage diagnostic spans index the original text.
+    pub fn preserve_comments(mut self, preserve: bool) -> Self {
+        self.preserve_comments = preserve;
+        self
+    }
+
+    /// In per-source rendering, extract `[vars]` one assignment at a time
+    /// instead of requiring the whole section to be valid TOML before
+    /// rendering. Declarations inside Tera blocks supply load-time bindings,
+    /// an unquoted template value (`port = {{ vars.base }}`) is typed from its
+    /// rendered text, and a malformed assignment is skipped, so valid vars and
+    /// inherited vars still render. A malformed assignment is reported as a
+    /// [`DiagnosticKind::SourceToml`](crate::DiagnosticKind::SourceToml)
+    /// diagnostic only when the rendered document is itself not valid TOML; the
+    /// load then still fails and the rendered text is returned in the report.
+    /// Diagnostics of tolerated assignments are marked `recovered`.
+    pub fn tolerant_vars(mut self, tolerant: bool) -> Self {
+        self.tolerant_vars = tolerant;
+        self
+    }
+
+    /// In per-source rendering, capture the load-time values a deferred
+    /// runtime expression reads. `{{ group ~ vars.suffix }}` is emitted as
+    /// `{% set vars = {"suffix": "…"} %}{{ group ~ vars.suffix }}` with the
+    /// value the declaring source saw, so sibling includes, `{% set %}` locals
+    /// and loop variables keep their own bindings at dispatch. Without this,
+    /// such expressions are preserved verbatim (or rejected, when they read a
+    /// Tera local) and re-evaluate against whatever the dispatch context holds.
+    pub fn capture_bindings(mut self, capture: bool) -> Self {
+        self.capture_bindings = capture;
+        self
+    }
+
+    pub(super) fn comments_preserved(&self) -> bool {
+        self.preserve_comments
+    }
+
+    pub(super) fn tolerates_vars(&self) -> bool {
+        self.tolerant_vars
     }
 
     pub(super) fn has_independent_roots(&self) -> bool {
@@ -334,6 +383,14 @@ impl LoadOptions {
                     .into(),
             ));
         }
+        if (self.preserve_comments || self.tolerant_vars || self.capture_bindings)
+            && self.render_mode != RenderMode::PerSource
+        {
+            return Err(Error::Extract(
+                "preserve_comments, tolerant_vars and capture_bindings require PerSource mode"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -364,27 +421,62 @@ fn comment_only(mut text: &str) -> bool {
 
 const MARKER_END: char = '\u{e001}';
 
+struct Tag {
+    text: String,
+    captures: Vec<Capture>,
+    /// Where the expression starts inside `text`.
+    expression: usize,
+}
+
 pub(super) struct Deferred<'a> {
     options: &'a LoadOptions,
     prefix: String,
     function_name: String,
-    tags: Vec<String>,
+    tags: Vec<Tag>,
     analyzer: Option<tera::Tera>,
 }
 
+/// One actual emission of a deferred tag during the document render: the tag
+/// and the self-contained text it restores to.
+struct Emitted {
+    tag: usize,
+    text: String,
+}
+
 pub(super) struct Emissions {
-    counts: Arc<Mutex<Vec<usize>>>,
+    records: Arc<Mutex<Vec<Emitted>>>,
     pub(super) prefix: String,
 }
 
 impl Emissions {
-    fn normalize(&self, table: &mut Table, persistent_prefix: &str) -> Result<()> {
-        let counts = self.counts.lock().unwrap();
-        let mut seen = vec![0; counts.len()];
+    /// Replace each emitted marker with a persistent one, registering the
+    /// emission's text as a tag of its own when it carries captured bindings.
+    fn normalize(
+        &self,
+        table: &mut Table,
+        persistent_prefix: &str,
+        tags: &mut Vec<Tag>,
+    ) -> Result<()> {
+        let records = self.records.lock().unwrap();
+        let mut persistent = Vec::with_capacity(records.len());
+        for record in records.iter() {
+            if tags[record.tag].text == record.text {
+                persistent.push(record.tag);
+            } else {
+                tags.push(Tag {
+                    text: record.text.clone(),
+                    captures: Vec::new(),
+                    expression: 0,
+                });
+                persistent.push(tags.len() - 1);
+            }
+        }
+        let mut seen = vec![0; records.len()];
         fn walk(
             value: &mut Value,
             prefix: &str,
             persistent: &str,
+            ids: &[usize],
             seen: &mut [usize],
         ) -> Result<()> {
             match value {
@@ -406,7 +498,7 @@ impl Emissions {
                         };
                         seen[index] += 1;
                         output.push_str(persistent);
-                        output.push_str(id);
+                        output.push_str(&ids[index].to_string());
                         output.push(MARKER_END);
                         rest = tail;
                     }
@@ -415,7 +507,7 @@ impl Emissions {
                 }
                 Value::Array(a) => {
                     for v in a {
-                        walk(v, prefix, persistent, seen)?;
+                        walk(v, prefix, persistent, ids, seen)?;
                     }
                 }
                 Value::Table(t) => {
@@ -426,7 +518,7 @@ impl Emissions {
                                     .into(),
                             ));
                         }
-                        walk(v, prefix, persistent, seen)?;
+                        walk(v, prefix, persistent, ids, seen)?;
                     }
                 }
                 _ => {}
@@ -439,9 +531,15 @@ impl Emissions {
                     "runtime variables are not supported in TOML keys or headers".into(),
                 ));
             }
-            walk(value, &self.prefix, persistent_prefix, &mut seen)?;
+            walk(
+                value,
+                &self.prefix,
+                persistent_prefix,
+                &persistent,
+                &mut seen,
+            )?;
         }
-        if seen != *counts {
+        if seen.iter().any(|count| *count != 1) {
             return Err(Error::Render(
                 "runtime variable marker was lost, duplicated or rendered outside a string value"
                     .into(),
@@ -560,7 +658,11 @@ impl<'a> Deferred<'a> {
         for offset in offsets.into_iter().rev() {
             annotated.insert_str(offset, &self.prefix);
         }
-        let classified = crate::vars::extract_vars(&annotated).ok();
+        let classified = if self.options.tolerant_vars {
+            Some(super::tolerant::extract(&annotated).vars)
+        } else {
+            crate::vars::extract_vars(&annotated).ok()
+        };
         Ok((text, classified))
     }
 
@@ -717,7 +819,9 @@ impl<'a> Deferred<'a> {
                     if document && (quote.delimiter == 0 || !quote.value) {
                         return Err(fail("must occur in a TOML string value"));
                     }
-                    if refs.iter().any(|n| bound(n) || possible(n)) {
+                    if !self.options.capture_bindings
+                        && refs.iter().any(|n| bound(n) || possible(n))
+                    {
                         return Err(fail("cannot be mixed with a load-time local variable"));
                     }
                     if frames
@@ -727,7 +831,35 @@ impl<'a> Deferred<'a> {
                         return Err(fail("is not supported inside a capture or component"));
                     }
                     let marker = format!("{}{}{MARKER_END}", self.prefix, self.tags.len());
-                    self.tags.push(tag.to_owned());
+                    let captures = if self.options.capture_bindings && document {
+                        let roots: Vec<&str> = refs
+                            .iter()
+                            .copied()
+                            .filter(|n| !self.options.matches(n))
+                            .collect();
+                        let mut captures = static_captures(expression, &roots);
+                        // A reference the scanner could not place is captured whole.
+                        for root in &roots {
+                            if !captures.iter().any(|c| c.root == *root) {
+                                captures.push(Capture {
+                                    root: (*root).to_owned(),
+                                    path: Vec::new(),
+                                    spans: Vec::new(),
+                                });
+                            }
+                        }
+                        captures
+                    } else {
+                        Vec::new()
+                    };
+                    self.tags.push(Tag {
+                        text: tag.to_owned(),
+                        captures,
+                        expression: (expression.as_ptr() as usize)
+                            .checked_sub(tag.as_ptr() as usize)
+                            .filter(|offset| *offset <= tag.len())
+                            .unwrap_or(0),
+                    });
                     let left = if tag.starts_with("{{-") { "-" } else { "" };
                     let right = if tag.ends_with("-}}") { "-" } else { "" };
                     let newlines = "\n".repeat(tag.matches('\n').count());
@@ -900,20 +1032,44 @@ impl<'a> Deferred<'a> {
         // can skip it) and require it to land in a parsed string value.
         let name = &self.function_name;
         let prefix = format!("\u{e002}{}", &self.prefix[3..]);
-        let counts = Arc::new(Mutex::new(vec![0; self.tags.len()]));
-        let calls = Arc::clone(&counts);
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::clone(&records);
         let emitted_prefix = prefix.clone();
+        let templates: Vec<(String, Vec<Capture>, usize)> = self
+            .tags
+            .iter()
+            .map(|tag| (tag.text.clone(), tag.captures.clone(), tag.expression))
+            .collect();
         let mut tera = engine.tera_mut().clone();
         tera.register_function(
             name.clone(),
             move |kwargs: tera::Kwargs, _: &tera::State| {
                 let index: usize = kwargs.must_get("index")?;
-                let mut counts = calls.lock().unwrap();
-                let count = counts
-                    .get_mut(index)
+                let (text, captures, expression) = templates
+                    .get(index)
                     .ok_or_else(|| tera::Error::message("unknown runtime variable marker"))?;
-                *count += 1;
-                Ok(format!("{emitted_prefix}{index}{MARKER_END}"))
+                let text = if captures.is_empty() {
+                    text.clone()
+                } else {
+                    let mut values = Vec::with_capacity(captures.len());
+                    for i in 0..captures.len() {
+                        let value: Option<tera::Value> = kwargs.get(&format!("c{i}"))?;
+                        values.push(value.filter(|v| !v.is_none() && !v.is_undefined()));
+                    }
+                    let mut defined = Vec::new();
+                    for j in 0..roots(captures).len() {
+                        let root: Option<bool> = kwargs.get(&format!("r{j}"))?;
+                        defined.push(root.unwrap_or(false));
+                    }
+                    let text = substitute_loop(text, *expression, captures, &values)
+                        .map_err(|e| tera::Error::message(e.to_string()))?;
+                    let prelude = prelude(captures, values, &defined)
+                        .map_err(|e| tera::Error::message(e.to_string()))?;
+                    format!("{prelude}{text}")
+                };
+                let mut records = calls.lock().unwrap();
+                records.push(Emitted { tag: index, text });
+                Ok(format!("{emitted_prefix}{}{MARKER_END}", records.len() - 1))
             },
         );
         let mut source = String::with_capacity(text.len());
@@ -926,19 +1082,40 @@ impl<'a> Deferred<'a> {
             let (index, tail) = rest[i + self.prefix.len()..]
                 .split_once(MARKER_END)
                 .ok_or_else(|| Error::Render("corrupted runtime variable marker".into()))?;
-            source.push_str(&format!("{name}(index={index})"));
+            let args: String = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.tags.get(i))
+                .map(|tag| {
+                    let values = tag
+                        .captures
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| format!(", c{i}={}", c.guarded()));
+                    let defined = roots(&tag.captures)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, root)| format!(", r{j}=({root} is defined)"));
+                    values.chain(defined).collect()
+                })
+                .unwrap_or_default();
+            source.push_str(&format!("{name}(index={index}{args})"));
             rest = tail
                 .strip_prefix('`')
                 .ok_or_else(|| Error::Render("corrupted runtime variable marker".into()))?;
         }
         source.push_str(rest);
         let output = tera.render_str(&source, ctx, false)?;
-        Ok((output, Some(Emissions { counts, prefix })))
+        Ok((output, Some(Emissions { records, prefix })))
     }
 
-    pub(super) fn normalize(&self, table: &mut Table, emissions: Option<&Emissions>) -> Result<()> {
+    pub(super) fn normalize(
+        &mut self,
+        table: &mut Table,
+        emissions: Option<&Emissions>,
+    ) -> Result<()> {
         if let Some(emissions) = emissions {
-            emissions.normalize(table, &self.prefix)?;
+            emissions.normalize(table, &self.prefix, &mut self.tags)?;
         }
         Ok(())
     }
@@ -1006,9 +1183,9 @@ impl<'a> Deferred<'a> {
     pub(super) fn restore_rendered(
         &self,
         rendered: String,
-        emitted_prefix: Option<&str>,
+        emissions: Option<&Emissions>,
     ) -> Result<String> {
-        self.restore_rendered_impl(rendered, emitted_prefix, false)
+        self.restore_rendered_impl(rendered, emissions, false)
     }
 
     /// Restore markers for displaying invalid TOML. Decode and re-encode
@@ -1017,21 +1194,22 @@ impl<'a> Deferred<'a> {
     pub(super) fn restore_invalid_rendered(
         &self,
         rendered: String,
-        emitted_prefix: Option<&str>,
+        emissions: Option<&Emissions>,
     ) -> Result<String> {
-        self.restore_rendered_impl(rendered, emitted_prefix, true)
+        self.restore_rendered_impl(rendered, emissions, true)
     }
 
     fn restore_rendered_impl(
         &self,
         rendered: String,
-        emitted_prefix: Option<&str>,
+        emissions: Option<&Emissions>,
         invalid: bool,
     ) -> Result<String> {
         if !self.active() {
             return Ok(rendered);
         }
         let has_persistent = !self.prefix.is_empty() && rendered.contains(&self.prefix);
+        let emitted_prefix = emissions.map(|e| e.prefix.as_str());
         let has_emitted = emitted_prefix.is_some_and(|p| rendered.contains(p));
         if !has_persistent && !has_emitted {
             return Ok(rendered);
@@ -1063,11 +1241,11 @@ impl<'a> Deferred<'a> {
             let reencoded = match ValueDeserializer::parse(raw_token).and_then(String::deserialize)
             {
                 Ok(decoded) => {
-                    let restored = self.restore_markers(&decoded, emitted_prefix)?;
+                    let restored = self.restore_markers(&decoded, emissions)?;
                     let orig_newlines = raw_token.bytes().filter(|&b| b == b'\n').count();
                     encode_toml_string(kind, raw_token, &restored, orig_newlines)
                 }
-                Err(_) if invalid => self.restore_markers(raw_token, emitted_prefix)?,
+                Err(_) if invalid => self.restore_markers(raw_token, emissions)?,
                 Err(e) => {
                     return Err(Error::Render(format!(
                         "failed to decode rendered string: {e}"
@@ -1084,12 +1262,13 @@ impl<'a> Deferred<'a> {
         if invalid {
             // A malformed document can leave markers outside recognized
             // string tokens. Restore them literally for display as well.
-            return self.restore_markers(&out, emitted_prefix);
+            return self.restore_markers(&out, emissions);
         }
         Ok(out)
     }
 
-    fn restore_markers(&self, input: &str, emitted_prefix: Option<&str>) -> Result<String> {
+    fn restore_markers(&self, input: &str, emissions: Option<&Emissions>) -> Result<String> {
+        let emitted_prefix = emissions.map(|e| e.prefix.as_str());
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
         while !rest.is_empty() {
@@ -1097,11 +1276,11 @@ impl<'a> Deferred<'a> {
                 .then(|| rest.find(&self.prefix).map(|i| (i, self.prefix.len())))
                 .flatten();
             let emitted_pos = emitted_prefix.and_then(|p| rest.find(p).map(|i| (i, p.len())));
-            let next = match (persistent_pos, emitted_pos) {
-                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+            let (next, emitted) = match (persistent_pos, emitted_pos) {
+                (Some(a), Some(b)) if b.0 < a.0 => (Some(b), true),
+                (Some(a), _) => (Some(a), false),
+                (None, Some(b)) => (Some(b), true),
+                (None, None) => (None, false),
             };
             let Some((pos, prefix_len)) = next else {
                 out.push_str(rest);
@@ -1112,10 +1291,19 @@ impl<'a> Deferred<'a> {
             let Some((index, tail)) = rest.split_once(MARKER_END) else {
                 return Err(Error::Render("corrupted deferred marker".into()));
             };
-            let Some(tag) = index.parse::<usize>().ok().and_then(|i| self.tags.get(i)) else {
-                return Err(Error::Render("unknown deferred marker".into()));
-            };
-            out.push_str(tag);
+            let index = index.parse::<usize>().ok();
+            if emitted {
+                let records = emissions.expect("emitted marker").records.lock().unwrap();
+                let Some(record) = index.and_then(|i| records.get(i)) else {
+                    return Err(Error::Render("unknown deferred marker".into()));
+                };
+                out.push_str(&record.text);
+            } else {
+                let Some(tag) = index.and_then(|i| self.tags.get(i)) else {
+                    return Err(Error::Render("unknown deferred marker".into()));
+                };
+                out.push_str(&tag.text);
+            }
             rest = tail;
         }
         Ok(out)
@@ -1360,6 +1548,13 @@ impl TomlQuote {
             let b = bytes[i];
             if self.delimiter == b'"' && b == b'\\' {
                 i += 2;
+                continue;
+            }
+            if self.delimiter == 0 && b == b'#' {
+                // A preserved comment: inert text up to the end of the line.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
             if self.delimiter == 0 && matches!(b, b'"' | b'\'') {
