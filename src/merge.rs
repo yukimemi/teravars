@@ -5,6 +5,8 @@
 mod deferred;
 mod include;
 mod policy;
+#[cfg(feature = "tera1-compat")]
+mod tera1;
 pub use policy::*;
 
 use std::borrow::Cow;

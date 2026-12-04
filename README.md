@@ -387,6 +387,47 @@ surrounding literal text when no output or control tags occur outside comments.
 Mixed templates still follow the normal render and deferral rules. Both
 string-rendering options require `MergeBeforeRender`.
 
+### Tera 1 compatible string rendering (feature `tera1-compat`)
+
+Consumers migrating from Tera 1 (shun) hit syntax Tera 2 rejects, for example
+`{% set items = ["a", "b"] %}{{ items.0 }}`. With the `tera1-compat` feature,
+`LoadOptions::tera1_compat(true)` renders decoded string values with the
+native Tera 1 engine (an optional `tera` 1.x dependency) instead of Tera 2.
+No expression is rewritten: dotted numeric indices, bracket indexing, nested
+access, `as_str`, `date` and `now()` behave as Tera 1 defines them, and string
+literals, comments and `{% raw %}` are untouched by construction.
+
+```rust,ignore
+let options = LoadOptions::new()
+    .with_render_mode(RenderMode::MergeBeforeRender)
+    .preserve_unresolved(true)
+    .defer("args")
+    .tera1_compat(true);
+```
+
+Deferral, `preserve_unresolved`, `raw_vars_single_pass` and
+`preserve_comment_only` keep deciding *whether* a string renders; compat only
+changes *how*. A string that is not deferred renders at load time, so a bare
+`{{ now() }}` is evaluated at load (as in Tera 1); `defer_function("now")`
+keeps it for launch time. Requires `MergeBeforeRender`; the default is off and
+default behavior is unchanged.
+
+Limitations:
+
+- Only Tera 1 builtins exist. Functions, filters and tests registered on the
+  `Engine` (including the `std-helpers` such as `env()`, `hash`) are not
+  available to compat-rendered strings.
+- The Tera 1 context is built from the identifiers occurring in each string,
+  looked up in the Tera 2 context and `[vars]`; values are copied through
+  serialization.
+- `include` paths and document-level templates are still handled by the Tera 2
+  engine.
+- Deferral detection only inspects inside tags. A runtime word in literal text
+  (`args {{ vars.label }}`) does not defer the string, unlike shun's
+  whole-string word scan.
+- Verified against Tera 1.20 by `tests/tera1_compat.rs`; shun's own suite has
+  not been run against this option.
+
 ## Cargo features
 
 | feature       | default | what it adds |
@@ -394,6 +435,7 @@ string-rendering options require `MergeBeforeRender`.
 | `std-helpers` | yes     | functions: `env(name, default?)`, `home()`, `is_windows()`, `is_linux()`, `is_mac()`. filters: `\| hash`, `\| port_offset(start, range)` |
 | `shell`       | no      | `ps()` / `psf()` (Windows), `bash()` / `bashf()` (Unix) |
 | `merge`       | no      | `load_merged()` / `discover_config_files()` — yui/shun-style multi-file config loading |
+| `tera1-compat`| no      | `LoadOptions::tera1_compat` — render merge-before-render strings with native Tera 1 (implies `merge`) |
 | `tracing`     | no      | emit `tracing` events from internal operations |
 
 The point: today, every yukimemi/* tool that consumes a TOML config

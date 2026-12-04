@@ -30,6 +30,8 @@ pub struct LoadOptions {
     independent_roots: bool,
     raw_vars_single_pass: bool,
     preserve_comment_only: bool,
+    #[cfg(feature = "tera1-compat")]
+    tera1_compat: bool,
 }
 
 impl LoadOptions {
@@ -112,6 +114,21 @@ impl LoadOptions {
     /// comments and literal text. Mixed output/control templates still render.
     pub fn preserve_comment_only(mut self, preserve: bool) -> Self {
         self.preserve_comment_only = preserve;
+        self
+    }
+
+    /// In merge-before-render mode, render decoded string values with the
+    /// native Tera 1 engine instead of Tera 2, so Tera 1 templates (dotted
+    /// numeric indices like `items.0`, `as_str`, Tera 1 `now()` / `date`)
+    /// behave as they do in a Tera 1 consumer.
+    ///
+    /// Deferral options still decide *whether* a string is rendered; this only
+    /// changes *how*. Only Tera 1 builtins are available: functions, filters
+    /// and tests registered on the [`Engine`](crate::Engine) are not.
+    /// Include paths are still rendered by the engine.
+    #[cfg(feature = "tera1-compat")]
+    pub fn tera1_compat(mut self, enabled: bool) -> Self {
+        self.tera1_compat = enabled;
         self
     }
 
@@ -293,7 +310,15 @@ impl LoadOptions {
         {
             return Ok(None);
         }
-        let rendered = match engine.render(s, ctx) {
+        #[cfg(feature = "tera1-compat")]
+        let result = if self.tera1_compat {
+            super::tera1::render(s, ctx)
+        } else {
+            engine.render(s, ctx)
+        };
+        #[cfg(not(feature = "tera1-compat"))]
+        let result = engine.render(s, ctx);
+        let rendered = match result {
             Ok(rendered) => rendered,
             Err(_) if self.preserve_unresolved => return Ok(None),
             Err(err) => return Err(err),
@@ -324,6 +349,12 @@ impl LoadOptions {
         if !self.functions.is_empty() && self.render_mode != RenderMode::MergeBeforeRender {
             return Err(Error::Extract(
                 "deferred functions require MergeBeforeRender mode".into(),
+            ));
+        }
+        #[cfg(feature = "tera1-compat")]
+        if self.tera1_compat && self.render_mode != RenderMode::MergeBeforeRender {
+            return Err(Error::Extract(
+                "tera1_compat requires MergeBeforeRender mode".into(),
             ));
         }
         if (self.raw_vars_single_pass || self.preserve_comment_only)
