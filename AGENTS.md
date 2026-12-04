@@ -44,6 +44,10 @@ src/
                    include loading with cycle detection
   merge/include.rs — token-based discovery of static include directives
                      before Tera rendering
+  merge/capture.rs — static-reference scan + Tera literal serializer for
+                     `LoadOptions::capture_bindings`
+  merge/marks.rs   — opaque comment markers for `preserve_comments`
+  merge/tolerant.rs — assignment-level `[vars]` extractor for `tolerant_vars`
   helpers/
     mod.rs      — register_default; gates by feature
     env.rs      — env(name, default?)                     (cfg=std-helpers)
@@ -145,6 +149,20 @@ user before reverting any of them.
   characters are `#` and a space as a hidden line, even inside a
   string literal, so examples with commented TOML use `##` or
   `concat!`.
+
+- **Render-before-merge options are opt-in and per-source only.**
+  `preserve_comments` swaps each comment for an opaque `#`-comment marker
+  (so scanners keep seeing comment-shaped text and Tera never sees comment
+  text) and restores every *emitted* marker after rendering.
+  `tolerant_vars` extracts `[vars]` per assignment; malformed ones are
+  reported (as `SourceToml`, `recovered: true`) only when the rendered
+  document is itself invalid. `capture_bindings` makes the deferred-tag
+  marker function take the tag's static references (guarded with
+  `is defined`) so Tera evaluates them at emission, and restores the tag as
+  `{% set root = … %}` + original tag; `loop.attr` cannot be rebound in Tera
+  and is substituted in place. None of these may change default behavior.
+  `tests/consumers/todoke/` holds the real-consumer migration patch and its
+  verification script.
 
 ## teravars-specific tooling notes
 
