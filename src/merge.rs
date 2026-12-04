@@ -848,7 +848,7 @@ fn load_source_inner(
     // tolerated vars errors still index the (marked) source.
     let tolerated = (state.options.tolerates_vars()
         && state.options.render_mode() == RenderMode::PerSource)
-        .then(|| tolerant::extract(&raw));
+        .then(|| tolerant::extract_selected(&raw, engine, extra_ctx, &state.vars, state.options));
     let rewritten = include_paths.replacement(&raw, &rendered_paths);
     let raw = rewritten.as_deref().unwrap_or(&raw);
     if state.options.render_mode() == RenderMode::MergeBeforeRender {
@@ -1094,11 +1094,9 @@ fn resolve_include_path(
     rendered_include: &str,
 ) -> Result<PathBuf> {
     let home;
-    let home_relative = rendered_include.strip_prefix("~/").or_else(|| {
-        cfg!(windows)
-            .then(|| rendered_include.strip_prefix("~\\"))
-            .flatten()
-    });
+    let home_relative = rendered_include.strip_prefix("~/");
+    #[cfg(windows)]
+    let home_relative = home_relative.or_else(|| rendered_include.strip_prefix("~\\"));
     let rendered_include = if let Some(rest) = home_relative {
         home = dirs::home_dir()
             .ok_or_else(|| Error::Extract(format!("{source_id}: cannot determine home directory")))?
