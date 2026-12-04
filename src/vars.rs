@@ -230,7 +230,7 @@ pub fn expand_value(value: &mut Value, engine: &mut Engine, ctx: &Context) -> Re
     Ok(())
 }
 
-fn render_value(
+pub(crate) fn render_value(
     v: &Value,
     render: &mut impl FnMut(&str, &Context) -> Result<String>,
     ctx: &Context,

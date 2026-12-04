@@ -187,6 +187,7 @@ fn statement_end(text: &str, start: usize) -> usize {
     let b = text.as_bytes();
     let mut depth = 0usize;
     let mut i = start;
+    let mut recovery_header = None;
     while i < b.len() {
         match b[i] {
             b'"' | b'\'' => i = string_end(text, i),
@@ -202,10 +203,24 @@ fn statement_end(text: &str, start: usize) -> usize {
                 i += 1;
             }
             b'\n' if depth == 0 => return i,
+            b'\n' => {
+                // A new assignment cannot be an array element or a
+                // continuation of a TOML inline table.
+                let next = text[i + 1..].lines().next().unwrap_or("").trim();
+                if next.starts_with('[') && next.parse::<Table>().is_ok() {
+                    recovery_header.get_or_insert(i);
+                }
+                if split_key(next)
+                    .is_some_and(|eq| format!("{}= 0", &next[..eq]).parse::<Table>().is_ok())
+                {
+                    return recovery_header.unwrap_or(i);
+                }
+                i += 1;
+            }
             _ => i += 1,
         }
     }
-    b.len()
+    recovery_header.unwrap_or(b.len())
 }
 
 fn parse(text: &str, span: &Range<usize>) -> Result<Table, (toml::de::Error, Range<usize>)> {
@@ -453,6 +468,48 @@ fn relevant(statement: &str, target: &Target) -> bool {
 pub(super) fn typed_value(rendered: &str) -> Option<Value> {
     let mut table = format!("v = {rendered}").parse::<Table>().ok()?;
     table.remove("v")
+}
+
+/// Re-evaluate original expressions against each newly typed context. A
+/// dependent expression rendered against a provisional string must not be
+/// frozen before the referenced value acquires its actual TOML type.
+pub(super) fn resolve_typed(
+    vars: &mut Table,
+    extra: &tera::Context,
+    paths: &[Vec<String>],
+    mut render: impl FnMut(&str, &tera::Context, usize) -> crate::Result<String>,
+) -> crate::Result<()> {
+    let original = vars.clone();
+    let mut ctx = extra.clone();
+    let max_iter = crate::vars::DEFAULT_MAX_RESOLVE_ITERATIONS;
+    for iteration in 0..max_iter {
+        ctx.insert("vars", &*vars);
+        let mut next = Table::new();
+        let mut error = None;
+        for (key, value) in &original {
+            match crate::vars::render_value(value, &mut |s, ctx| render(s, ctx, iteration), &ctx) {
+                Ok(value) => {
+                    next.insert(key.clone(), value);
+                }
+                Err(err) => {
+                    error = Some(err);
+                }
+            }
+        }
+        retype(&mut next, paths);
+        for (key, value) in vars.iter() {
+            if !next.contains_key(key) {
+                next.insert(key.clone(), value.clone());
+            }
+        }
+        if next == *vars {
+            return error.map_or(Ok(()), Err);
+        }
+        *vars = next;
+    }
+    Err(crate::Error::ResolveNotConverged {
+        iterations: max_iter,
+    })
 }
 
 /// Replace rendered template candidates by their typed value.
