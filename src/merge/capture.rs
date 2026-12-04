@@ -102,10 +102,84 @@ fn string_end(b: &[u8], start: usize) -> usize {
     b.len()
 }
 
+struct Comprehension<'a> {
+    names: Vec<&'a str>,
+    body: std::ops::Range<usize>,
+    condition: std::ops::Range<usize>,
+}
+
+fn comprehensions(expression: &str) -> Vec<Comprehension<'_>> {
+    let b = expression.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'"' | b'\'' | b'`' => i = string_end(b, i),
+            c if is_start(c) => {
+                i += 1;
+                while i < b.len() && is_part(b[i]) {
+                    i += 1;
+                }
+            }
+            _ => i += expression[i..].chars().next().unwrap().len_utf8(),
+        }
+        tokens.push((start, &expression[start..i]));
+    }
+    let mut scopes = Vec::new();
+    for (open, &(start, token)) in tokens.iter().enumerate() {
+        if token != "[" {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut binding = None;
+        let mut iterable = None;
+        let mut condition = None;
+        for (j, &(offset, word)) in tokens.iter().enumerate().skip(open + 1) {
+            match word {
+                "[" | "{" | "(" => depth += 1,
+                "]" if depth == 0 => {
+                    if let (Some(f), Some(n)) = (binding, iterable) {
+                        scopes.push(Comprehension {
+                            names: tokens[f + 1..n]
+                                .iter()
+                                .map(|&(_, name)| name)
+                                .filter(|name| {
+                                    name.as_bytes().first().is_some_and(|&c| is_start(c))
+                                })
+                                .collect(),
+                            body: start + 1..tokens[n].0,
+                            condition: condition.unwrap_or(offset)..offset,
+                        });
+                    }
+                    break;
+                }
+                "]" | "}" | ")" => depth = depth.saturating_sub(1),
+                "for" if depth == 0 && binding.is_none() => binding = Some(j),
+                "in" if depth == 0 && binding.is_some() && iterable.is_none() => iterable = Some(j),
+                "if" if depth == 0 && iterable.is_some() && condition.is_none() => {
+                    condition = Some(offset)
+                }
+                _ => {}
+            }
+        }
+    }
+    scopes
+}
+
 /// Static references to `roots` inside `expression`, as the longest attribute
 /// path made only of `.name` and `["literal"]` steps.
 pub(super) fn static_captures(expression: &str, roots: &[&str]) -> Vec<Capture> {
     let b = expression.as_bytes();
+    let scopes = if expression.contains("for") {
+        comprehensions(expression)
+    } else {
+        Vec::new()
+    };
     let mut found: Vec<Capture> = Vec::new();
     let mut after_is = false;
     let mut i = 0;
@@ -134,7 +208,13 @@ pub(super) fn static_captures(expression: &str, roots: &[&str]) -> Vec<Capture> 
             } else if after_is {
                 // The test name after `is` / `is not`.
                 after_is = word == "not";
-            } else if !skip && roots.contains(&word) {
+            } else if !skip
+                && roots.contains(&word)
+                && !scopes.iter().any(|scope| {
+                    scope.names.contains(&word)
+                        && (scope.body.contains(&start) || scope.condition.contains(&start))
+                })
+            {
                 let mut path = Vec::new();
                 loop {
                     if word == LOOP && !path.is_empty() {
@@ -440,6 +520,20 @@ mod tests {
         );
         assert_eq!(paths("a | x(vars=1) ~ vars.k", &roots), ["vars:k"]);
         assert_eq!(paths("x is not defined", &roots), ["x:"]);
+    }
+
+    #[test]
+    fn comprehension_bindings_are_not_captured() {
+        let roots = ["x", "vars"];
+        assert_eq!(
+            paths("[x for x in vars.items if x]", &roots),
+            ["vars:items"]
+        );
+        assert_eq!(paths("[x for x in x] ~ x", &roots), ["x:"]);
+        assert_eq!(
+            paths("[[x for x in vars.items] for x in x]", &roots),
+            ["vars:items", "x:"]
+        );
     }
 
     #[test]

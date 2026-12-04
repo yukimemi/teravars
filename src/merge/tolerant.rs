@@ -6,10 +6,8 @@
 //! value (`port = {{ vars.base }}`) loses every var. This extractor reads the
 //! document one assignment at a time instead:
 //!
-//! - Tera control tags between statements are ignored, so declarations inside
-//!   conditional blocks supply load-time bindings. The candidate set is a
-//!   superset of what any one render produces; a later declaration of a key
-//!   wins. The rendered document stays authoritative for the merged result.
+//! - A projection of Tera control tags and statement indices selects active
+//!   declarations without evaluating their values prematurely.
 //! - A value containing template syntax outside a TOML string is kept as its
 //!   template text, rendered by the normal vars resolution, and re-typed from
 //!   the rendered text ([`typed_value`]).
@@ -37,35 +35,113 @@ enum Target {
 }
 
 pub(super) fn extract(text: &str) -> Extracted {
+    let (blank, statements, _, _) = project(text);
+    collect(&blank, &statements)
+}
+
+enum Statement {
+    Header(Range<usize>),
+    Assignment(Range<usize>),
+}
+
+fn project(text: &str) -> (String, Vec<Statement>, String, Vec<usize>) {
     let mut blank = text.as_bytes().to_vec();
     for range in comment_ranges(text) {
         blank[range].fill(b' ');
     }
     let blank = String::from_utf8(blank).expect("comments are blanked as whole characters");
-    let mut out = Extracted {
-        vars: Table::new(),
-        typed: Vec::new(),
-        errors: Vec::new(),
-    };
+    let mut statements = Vec::new();
+    let mut projection = String::new();
+    let mut unconditional = Vec::new();
+    let mut depth = 0usize;
+    let mut header_certain = true;
     let b = blank.as_bytes();
-    let mut target = Target::Root;
+    use std::fmt::Write as _;
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
             i += 1;
         } else if b[i] == b'{' && matches!(b.get(i + 1), Some(b'%' | b'#' | b'{')) {
-            i = tag_end(&blank, i).unwrap_or(b.len());
+            let Some(end) = tag_end(&blank, i) else {
+                break;
+            };
+            if b[i + 1] == b'%' {
+                projection.push_str(&blank[i..end]);
+                let body = crate::comments::trim_tera_tag(&blank[i + 2..end - 2]);
+                match crate::vars::tera_block_delta(body.split_whitespace().next().unwrap_or("")) {
+                    1 => depth += 1,
+                    -1 => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            i = end;
         } else if b[i] == b'[' {
             let end = blank[i..].find('\n').map_or(b.len(), |n| i + n);
-            header(&blank, i..end, &mut target, &mut out);
+            let _ = write!(projection, "{};", statements.len());
+            header_certain = depth == 0;
+            if header_certain {
+                unconditional.push(statements.len());
+            }
+            statements.push(Statement::Header(i..end));
             i = end;
         } else {
             let end = statement_end(&blank, i);
-            assignment(&blank, i..end, &target, &mut out);
+            let _ = write!(projection, "{};", statements.len());
+            if depth == 0 && header_certain {
+                unconditional.push(statements.len());
+            }
+            statements.push(Statement::Assignment(i..end));
             i = end;
         }
     }
+    (blank, statements, projection, unconditional)
+}
+
+fn collect<'a>(blank: &str, statements: impl IntoIterator<Item = &'a Statement>) -> Extracted {
+    let mut out = Extracted {
+        vars: Table::new(),
+        typed: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut target = Target::Root;
+    for statement in statements {
+        match statement {
+            Statement::Header(span) => header(blank, span.clone(), &mut target, &mut out),
+            Statement::Assignment(span) => assignment(blank, span.clone(), &target, &mut out),
+        }
+    }
     out
+}
+
+pub(super) fn extract_selected(
+    text: &str,
+    engine: &mut crate::Engine,
+    extra: &tera::Context,
+    inherited: &Table,
+    options: &super::LoadOptions,
+) -> Extracted {
+    let (blank, statements, projection, unconditional) = project(text);
+    if !projection.contains("{%") {
+        return collect(&blank, &statements);
+    }
+    let mut seed = inherited.clone();
+    let candidates = collect(&blank, unconditional.iter().map(|&i| &statements[i]));
+    options.merge_vars(&mut seed, candidates.vars);
+    let mut ctx = extra.clone();
+    ctx.insert("vars", &seed);
+    match engine.render(&projection, &ctx) {
+        Ok(selected) => collect(
+            &blank,
+            selected.split(';').filter_map(|index| {
+                index
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| statements.get(i))
+            }),
+        ),
+        Err(_) => collect(&blank, &statements),
+    }
 }
 
 /// End (exclusive) of the Tera tag opening at `start`.

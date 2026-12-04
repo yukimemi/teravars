@@ -206,7 +206,7 @@ fn assignments_invalid_only_before_rendering_are_not_diagnosed() {
 #[test]
 fn conditional_declarations_supply_load_time_bindings() {
     let report = text(concat!(
-        "{% if true %}\n[vars]\ncmd = 'echo'\n{% endif %}\n",
+        "{% if true %}\n[vars]\ncmd = 'echo'\n{% else %}\n[vars]\ncmd = 'wrong'\n{% endif %}\n",
         "[t]\nc = '{{ vars.cmd | default(value=\"fallback\") }}'\n",
     ));
     assert!(report.error.is_none(), "{:?}", report.diagnostics);
