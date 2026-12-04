@@ -125,7 +125,7 @@ impl LoadOptions {
     /// Deferral options still decide *whether* a string is rendered; this only
     /// changes *how*. Only Tera 1 builtins are available: functions, filters
     /// and tests registered on the [`Engine`](crate::Engine) are not.
-    /// Include paths are still rendered by the engine.
+    /// Include paths use the same renderer, with the extra context.
     #[cfg(feature = "tera1-compat")]
     pub fn tera1_compat(mut self, enabled: bool) -> Self {
         self.tera1_compat = enabled;
@@ -310,15 +310,7 @@ impl LoadOptions {
         {
             return Ok(None);
         }
-        #[cfg(feature = "tera1-compat")]
-        let result = if self.tera1_compat {
-            super::tera1::render(s, ctx)
-        } else {
-            engine.render(s, ctx)
-        };
-        #[cfg(not(feature = "tera1-compat"))]
-        let result = engine.render(s, ctx);
-        let rendered = match result {
+        let rendered = match self.render_template(s, engine, ctx) {
             Ok(rendered) => rendered,
             Err(_) if self.preserve_unresolved => return Ok(None),
             Err(err) => return Err(err),
@@ -326,6 +318,19 @@ impl LoadOptions {
         // Do not partially expand a mixed value whose runtime dependency
         // arrived indirectly through a variable.
         Ok((self.raw_vars_single_pass || !self.runtime_template(&rendered)).then_some(rendered))
+    }
+
+    pub(super) fn render_template(
+        &self,
+        text: &str,
+        engine: &mut crate::Engine,
+        ctx: &tera::Context,
+    ) -> Result<String> {
+        #[cfg(feature = "tera1-compat")]
+        if self.tera1_compat {
+            return super::tera1::render(text, ctx);
+        }
+        engine.render(text, ctx)
     }
 
     fn validate(&self) -> Result<()> {

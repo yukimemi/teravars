@@ -118,6 +118,13 @@ fn legacy_builtins_match_tera1() {
 
 #[test]
 fn now_is_evaluated_at_load_time_unless_deferred() {
+    let timestamp = "{{ now(timestamp=true) }}";
+    let read_now = || native(timestamp, "").parse::<i64>().unwrap();
+    let before = read_now();
+    let stamp = load(timestamp).parse::<i64>().unwrap();
+    let after = read_now();
+    assert!((before..=after).contains(&stamp));
+
     let rendered = load("{{ now() }}");
     assert!(
         rendered.contains('T') && !rendered.contains("{{"),
@@ -139,6 +146,7 @@ fn now_is_evaluated_at_load_time_unless_deferred() {
         load_with(&deferred, "", "{{ now() }}").unwrap(),
         "{{ now() }}"
     );
+    assert_eq!(load_with(&deferred, "", timestamp).unwrap(), timestamp);
 }
 
 #[test]
@@ -183,6 +191,44 @@ fn vars_remain_raw_and_context_values_are_visible() {
         Some("{{ vars.list.1 }}/testos")
     );
     assert_eq!(merged.vars["raw"].as_str(), Some("{{ vars.list.1 }}"));
+}
+
+#[test]
+fn native_include_and_resolved_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = r#"{% set items = ["first"] %}{{ items.0 }}"#;
+    let mut ctx = ctx();
+    ctx.insert("paths", &["child.toml"]);
+    let mut native_ctx = tera1::Context::new();
+    native_ctx.insert("paths", &["child.toml"]);
+    let include = "{{ paths.0 }}";
+    let child = tera1::Tera::one_off(include, &native_ctx, false).unwrap();
+    assert_eq!(child, "child.toml");
+    std::fs::write(
+        dir.path().join(child),
+        format!("[vars]\nvalue = '{template}'\n"),
+    )
+    .unwrap();
+    let root = dir.path().join("root.toml");
+    std::fs::write(
+        &root,
+        format!("include = ['{include}']\nvalue = '{{{{ vars.value }}}}'\n"),
+    )
+    .unwrap();
+    let merged = load_merged_sources_with(
+        [ConfigSource::path(&root)],
+        &mut Engine::new(),
+        &ctx,
+        &options(true)
+            .raw_vars_single_pass(false)
+            .preserve_unresolved(false),
+    )
+    .unwrap();
+    assert_eq!(
+        merged.vars["value"].as_str(),
+        Some(native(template, "").as_str())
+    );
+    assert_eq!(merged.config["value"].as_str(), Some(template));
 }
 
 #[test]

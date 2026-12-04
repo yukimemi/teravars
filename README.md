@@ -391,8 +391,9 @@ string-rendering options require `MergeBeforeRender`.
 
 Consumers migrating from Tera 1 (shun) hit syntax Tera 2 rejects, for example
 `{% set items = ["a", "b"] %}{{ items.0 }}`. With the `tera1-compat` feature,
-`LoadOptions::tera1_compat(true)` renders decoded string values with the
-native Tera 1 engine (an optional `tera` 1.x dependency) instead of Tera 2.
+`LoadOptions::tera1_compat(true)` renders decoded string values and include
+paths with the native Tera 1 engine (an optional `tera` 1.x dependency)
+instead of Tera 2.
 No expression is rewritten: dotted numeric indices, bracket indexing, nested
 access, `as_str`, `date` and `now()` behave as Tera 1 defines them, and string
 literals, comments and `{% raw %}` are untouched by construction.
@@ -420,8 +421,9 @@ Limitations:
 - The Tera 1 context is built from the identifiers occurring in each string,
   looked up in the Tera 2 context and `[vars]`; values are copied through
   serialization.
-- `include` paths and document-level templates are still handled by the Tera 2
-  engine.
+- `include` paths use only the extra context, as in the default mode; runtime
+  include paths remain errors. Document-level templates are not supported in
+  merge-before-render mode.
 - Deferral detection only inspects inside tags. A runtime word in literal text
   (`args {{ vars.label }}`) does not defer the string, unlike shun's
   whole-string word scan.
