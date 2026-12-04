@@ -403,15 +403,23 @@ let options = LoadOptions::new()
     .with_render_mode(RenderMode::MergeBeforeRender)
     .preserve_unresolved(true)
     .defer("args")
+    .whole_value_deferral(true)
     .tera1_compat(true);
 ```
 
 Deferral, `preserve_unresolved`, `raw_vars_single_pass` and
-`preserve_comment_only` keep deciding *whether* a string renders; compat only
-changes *how*. A string that is not deferred renders at load time, so a bare
-`{{ now() }}` is evaluated at load (as in Tera 1); `defer_function("now")`
-keeps it for launch time. Requires `MergeBeforeRender`; the default is off and
-default behavior is unchanged.
+`preserve_comment_only` keep deciding *whether* a string renders; the Tera 1
+renderer only changes *how*. A string that is not deferred renders at load
+time, so a bare `{{ now() }}` is evaluated at load (as in Tera 1);
+`defer_function("now")` keeps it for launch time. Both `tera1_compat` and
+`whole_value_deferral` require `MergeBeforeRender` and are off by default.
+
+For Shun's native load-time name check, opt in to `whole_value_deferral(true)`.
+It matches deferred names and prefixes throughout decoded strings, including
+literal text (`args {{ now() }}`), quoted arguments, comments and raw blocks.
+Identifier boundaries are Unicode-aware and member names immediately after
+a dot are excluded (`vars.args`). Without this option, names are detected
+only inside tags. Function deferral continues to detect calls inside tags.
 
 Limitations:
 
@@ -424,9 +432,6 @@ Limitations:
 - `include` paths use only the extra context, as in the default mode; runtime
   include paths remain errors. Document-level templates are not supported in
   merge-before-render mode.
-- Deferral detection only inspects inside tags. A runtime word in literal text
-  (`args {{ vars.label }}`) does not defer the string, unlike shun's
-  whole-string word scan.
 - Verified against Tera 1.20 by `tests/tera1_compat.rs`; shun's own suite has
   not been run against this option.
 

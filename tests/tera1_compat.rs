@@ -162,6 +162,58 @@ fn deferred_runtime_templates_are_preserved() {
 }
 
 #[test]
+fn whole_value_deferral_matches_shun_load_time_boundaries() {
+    let whole = options(true).whole_value_deferral(true);
+    let vars = "args = 'member'\nfile_path = 'path'";
+    // Shun's contains_bare_ident scans the entire string, not just tags.
+    for t in [
+        "args {{ now() }}",
+        "{{ now() }} args_list",
+        "{{ 'args' }} {{ 42 }}",
+        "{# args #}{{ 42 }}",
+        "{% raw %}file_path{% endraw %}{{ 42 }}",
+        "file_path {{ 42 }}",
+        "args.0 {{ 42 }}",
+        "日本語 args {{ 42 }}",
+    ] {
+        assert_eq!(load_with(&whole, vars, t).unwrap(), t, "{t}");
+    }
+    for t in [
+        "{{ vars.args }} {{ vars.file_path }}",
+        ".args {{ 42 }}",
+        "argsx {{ 42 }}",
+        "my_args {{ 42 }}",
+        "日本語args {{ 42 }}",
+        "args日本語 {{ 42 }}",
+    ] {
+        assert_eq!(load_with(&whole, vars, t).unwrap(), native(t, vars), "{t}");
+    }
+    // Existing tag-only behavior remains independently selectable.
+    let t = "args {{ 42 }}";
+    assert_native(t, vars);
+    let deferred = whole.defer_function("now");
+    assert_eq!(
+        load_with(&deferred, "", "{{ now() }}").unwrap(),
+        "{{ now() }}"
+    );
+    assert_eq!(
+        load_with(&deferred, vars, "{{ vars.args }}").unwrap(),
+        "member"
+    );
+}
+
+#[test]
+fn whole_value_deferral_requires_merge_before_render() {
+    let err = load_with(
+        &LoadOptions::new().whole_value_deferral(true),
+        "",
+        "{{ 42 }}",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("whole_value_deferral"), "{err}");
+}
+
+#[test]
 fn unresolved_values_are_preserved_or_fail_per_option() {
     let t = "{{ missing.0 }}";
     assert_eq!(load(t), t);

@@ -30,6 +30,7 @@ pub struct LoadOptions {
     independent_roots: bool,
     raw_vars_single_pass: bool,
     preserve_comment_only: bool,
+    whole_value_deferral: bool,
     #[cfg(feature = "tera1-compat")]
     tera1_compat: bool,
 }
@@ -117,6 +118,16 @@ impl LoadOptions {
         self
     }
 
+    /// In merge-before-render mode, match deferred names and prefixes anywhere
+    /// in the decoded string, including literal text, quoted arguments and
+    /// comments, as in Shun's native load-time check. Identifier boundaries
+    /// are Unicode-aware; names immediately preceded by `.` are excluded.
+    /// Deferred functions still match calls inside template tags.
+    pub fn whole_value_deferral(mut self, enabled: bool) -> Self {
+        self.whole_value_deferral = enabled;
+        self
+    }
+
     /// In merge-before-render mode, render decoded string values with the
     /// native Tera 1 engine instead of Tera 2, so Tera 1 templates (dotted
     /// numeric indices like `items.0`, `as_str`, Tera 1 `now()` / `date`)
@@ -177,6 +188,18 @@ impl LoadOptions {
         if self.names.is_empty() && self.prefixes.is_empty() && self.functions.is_empty() {
             return false;
         }
+        if self.whole_value_deferral {
+            // Keep dots in each run so member names are not mistaken for roots.
+            if text
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .any(|word| self.matches(word.split('.').next().unwrap()))
+            {
+                return true;
+            }
+            if self.functions.is_empty() {
+                return false;
+            }
+        }
         let mut pos = 0;
         while let Some(offset) = text[pos..].find('{') {
             let start = pos + offset;
@@ -217,7 +240,8 @@ impl LoadOptions {
             } else {
                 &words
             };
-            if references(expr).iter().any(|name| self.matches(name))
+            if (!self.whole_value_deferral
+                && references(expr).iter().any(|name| self.matches(name)))
                 || expr.windows(2).enumerate().any(|(i, pair)| {
                     pair[1] == "("
                         && self.functions.contains(pair[0])
@@ -360,6 +384,11 @@ impl LoadOptions {
         if self.tera1_compat && self.render_mode != RenderMode::MergeBeforeRender {
             return Err(Error::Extract(
                 "tera1_compat requires MergeBeforeRender mode".into(),
+            ));
+        }
+        if self.whole_value_deferral && self.render_mode != RenderMode::MergeBeforeRender {
+            return Err(Error::Extract(
+                "whole_value_deferral requires MergeBeforeRender mode".into(),
             ));
         }
         if (self.raw_vars_single_pass || self.preserve_comment_only)
