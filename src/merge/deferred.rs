@@ -964,39 +964,47 @@ impl<'a> Deferred<'a> {
         ctx: &tera::Context,
         source: &SourceId,
         best_effort: bool,
-        classified: Option<&Table>,
+        (classified, typed): (Option<&Table>, &[Vec<String>]),
     ) -> Result<()> {
-        if !self.active() {
+        if !self.active() && typed.is_empty() {
             let result = crate::vars::resolve_in_context(vars, engine, ctx);
             return if best_effort { Ok(()) } else { result };
         }
         let mut invalid = false;
-        let result = crate::vars::resolve_with_renderer(
-            vars,
-            ctx,
-            crate::vars::DEFAULT_MAX_RESOLVE_ITERATIONS,
-            |text, ctx, iteration| {
-                if !text.contains("{{") && !text.contains("{%") {
-                    return engine.render(text, ctx);
-                }
-                // The document scan already classified free runtime references
-                // in extracted values. On the first per-file iteration, let
-                // surviving tags use the caller context just as ordinary vars
-                // extraction does; their enclosing document locals are absent.
-                // Subsequent iterations can expose new, unclassified tags.
-                let (protected, _) = self
-                    .protect_impl(
-                        text,
-                        source,
-                        true,
-                        false,
-                        Some((ctx, classified)),
-                        !best_effort || iteration != 0,
-                    )
-                    .inspect_err(|_| invalid = true)?;
-                engine.render(&protected, ctx)
-            },
-        );
+        let mut render = |text: &str, ctx: &tera::Context, iteration| {
+            if !self.active() {
+                return engine.render(text, ctx);
+            }
+            if !text.contains("{{") && !text.contains("{%") {
+                return engine.render(text, ctx);
+            }
+            // The document scan already classified free runtime references
+            // in extracted values. On the first per-file iteration, let
+            // surviving tags use the caller context just as ordinary vars
+            // extraction does; their enclosing document locals are absent.
+            // Subsequent iterations can expose new, unclassified tags.
+            let (protected, _) = self
+                .protect_impl(
+                    text,
+                    source,
+                    true,
+                    false,
+                    Some((ctx, classified)),
+                    !best_effort || iteration != 0,
+                )
+                .inspect_err(|_| invalid = true)?;
+            engine.render(&protected, ctx)
+        };
+        let result = if typed.is_empty() {
+            crate::vars::resolve_with_renderer(
+                vars,
+                ctx,
+                crate::vars::DEFAULT_MAX_RESOLVE_ITERATIONS,
+                render,
+            )
+        } else {
+            super::tolerant::resolve_typed(vars, ctx, typed, &mut render)
+        };
         if best_effort && !invalid {
             Ok(())
         } else {

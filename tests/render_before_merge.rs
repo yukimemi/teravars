@@ -183,6 +183,48 @@ fn malformed_vars_assignments_keep_valid_vars_and_report_precisely() {
 }
 
 #[test]
+fn typed_dependencies_are_recomputed_until_consistent() {
+    let report = text(concat!(
+        "[vars]\nbase = 1\nitems = [{{ vars.base }}]\n",
+        "count = {{ vars.items | length }}\n",
+        "[t]\ncount = {{ vars.count }}\n",
+    ));
+    assert!(report.error.is_none(), "{:?}", report.diagnostics);
+    let merged = &report.rendered.merged;
+    assert_eq!(merged.vars["count"].as_integer(), Some(1));
+    assert_eq!(merged.config["t"]["count"].as_integer(), Some(1));
+}
+
+#[test]
+fn unterminated_array_does_not_hide_following_vars() {
+    let report = text("[vars]\nbroken = [\nok = 'fine'\n[t]\nv = '{{ vars.ok }}'\n");
+    assert!(report.error.is_some());
+    assert!(only_root(&report).contains("v = 'fine'"));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.recovered && matches!(d.kind, DiagnosticKind::SourceToml(_)))
+    );
+}
+
+#[test]
+fn expanded_include_keeps_original_vars_diagnostic_offsets() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.toml"), "a = 1\n").unwrap();
+    let source = "include = ['{{ env.HOME | replace(from=\"/h\", to=\"a.toml\") }}']\n[vars]\nbroken = ???\n";
+    let path = dir.path().join("root.toml");
+    fs::write(&path, source).unwrap();
+    let report = report(ConfigSource::path(&path), &options());
+    let diagnostic = report.diagnostics.iter().find(|d| d.recovered).unwrap();
+    assert_eq!(diagnostic.location.line, Some(3));
+    assert_eq!(
+        &source[diagnostic.location.span.clone().unwrap()],
+        "broken = ???"
+    );
+}
+
+#[test]
 fn assignments_invalid_only_before_rendering_are_not_diagnosed() {
     let report = text(concat!(
         "[vars]\n",
@@ -424,7 +466,7 @@ fn comments_and_tera_comments_on_include_lines() {
     let path = dir.path().join("root.toml");
     fs::write(
         &path,
-        "include = [\n  'a.toml', # first\n  'b.toml' {# second #}\n] # all\n",
+        "include = [\n  '{{ env.HOME | replace(from=\"/h\", to=\"a.toml\") }}', # first\n  'b.toml' {# second #}\n] # all\n",
     )
     .unwrap();
     let report = report(ConfigSource::path(&path), &options());
@@ -434,6 +476,7 @@ fn comments_and_tera_comments_on_include_lines() {
         Some(2)
     );
     assert!(only_root(&report).contains("# all"));
+    assert!(only_root(&report).contains("# first"));
 }
 
 #[test]

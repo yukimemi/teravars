@@ -626,7 +626,7 @@ fn load_internal_report<'a, S: Into<ConfigSource<'a>>>(
             extra_ctx,
             &merged_vars_id,
             false,
-            None,
+            (None, &[]),
         )?;
     }
     deferred.restore(&mut state.vars)?;
@@ -846,6 +846,7 @@ fn load_source_inner(
         .map(|span| locate(&source_id, &original, &raw, &marks, Some(span)));
     // Extract before the include assignment is rewritten, so spans of
     // tolerated vars errors still index the (marked) source.
+    let extracted_source = raw.as_ref();
     let tolerated = (state.options.tolerates_vars()
         && state.options.render_mode() == RenderMode::PerSource)
         .then(|| tolerant::extract_selected(&raw, engine, extra_ctx, &state.vars, state.options));
@@ -914,11 +915,11 @@ fn load_source_inner(
         extra_ctx,
         &source_id,
         true,
-        classified.as_ref(),
+        (
+            classified.as_ref(),
+            tolerated.as_ref().map_or(&[][..], |e| e.typed.as_slice()),
+        ),
     )?;
-    if let Some(extracted) = &tolerated {
-        tolerant::retype(&mut resolution_vars, &extracted.typed);
-    }
 
     let mut ctx = extra_ctx.clone();
     ctx.insert("vars", &resolution_vars);
@@ -959,7 +960,13 @@ fn load_source_inner(
             if let Some(extracted) = tolerated {
                 for (err, span) in extracted.errors {
                     state.diagnostics.push(LoadDiagnostic {
-                        location: locate(&source_id, &original, raw, &marks, Some(span)),
+                        location: locate(
+                            &source_id,
+                            &original,
+                            extracted_source,
+                            &marks,
+                            Some(span),
+                        ),
                         included_from: state.ancestry.clone(),
                         kind: DiagnosticKind::SourceToml(err),
                         recovered: true,
