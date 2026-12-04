@@ -368,6 +368,36 @@ fn tera_locals_loop_variables_and_env_are_captured() {
 }
 
 #[test]
+fn deferred_expression_captures_shadowed_runtime_name() {
+    let report = text("{% set rule = 'local' %}\n[t]\na = '{{ group ~ rule }}'\n");
+    assert!(report.error.is_none(), "{:?}", report.diagnostics);
+    let mut ctx = Context::new();
+    ctx.insert("group", "g-");
+    ctx.insert("rule", "late");
+    let template = report.rendered.merged.config["t"]["a"].as_str().unwrap();
+    assert_eq!(Engine::new().render(template, &ctx).unwrap(), "g-local");
+}
+
+#[test]
+fn deferred_expression_distinguishes_null_from_missing() {
+    let report = text(concat!(
+        "{% set x = none %}\n",
+        "{% set m = {\"value\": none} %}\n",
+        "[t]\n",
+        "a = '{{ group ~ (\"yes\" if x == none else \"no\") }}'\n",
+        "b = '{{ group ~ (\"yes\" if m.value == none and m.missing is undefined else \"no\") }}'\n",
+    ));
+    assert!(report.error.is_none(), "{:?}", report.diagnostics);
+    let t = &report.rendered.merged.config["t"];
+    for key in ["a", "b"] {
+        assert_eq!(
+            dispatch(t[key].as_str().unwrap(), &toml::Table::new()),
+            "g-yes"
+        );
+    }
+}
+
+#[test]
 fn captured_expressions_do_not_borrow_what_their_source_lacked() {
     let report = text(concat!(
         "[t]\n",
@@ -466,7 +496,7 @@ fn comments_and_tera_comments_on_include_lines() {
     let path = dir.path().join("root.toml");
     fs::write(
         &path,
-        "include = [\n  '{{ env.HOME | replace(from=\"/h\", to=\"a.toml\") }}', # first\n  'b.toml' {# second #}\n] # all\n",
+        "include = [\n  {# é 日本語 #} '{{ env.HOME | replace(from=\"/h\", to=\"a.toml\") }}', # first\n  'b.toml' {# second #}\n] # all\n",
     )
     .unwrap();
     let report = report(ConfigSource::path(&path), &options());
