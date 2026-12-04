@@ -387,6 +387,55 @@ surrounding literal text when no output or control tags occur outside comments.
 Mixed templates still follow the normal render and deferral rules. Both
 string-rendering options require `MergeBeforeRender`.
 
+### Render-before-merge policies (per-source mode)
+
+Three more opt-ins extend the default per-source mode for consumers that
+render each document before merging and need the rendered text back. They are
+independent, disabled by default, and rejected with `MergeBeforeRender`.
+
+```rust
+use teravars::{LoadOptions, VarsScope};
+
+let options = LoadOptions::new()
+    .defer("group")
+    .with_vars_scope(VarsScope::SiblingIsolated)
+    .preserve_comments(true)
+    .tolerant_vars(true)
+    .capture_bindings(true);
+```
+
+- `preserve_comments(true)`: ordinary TOML comments stay in
+  `RenderedSource::rendered`, including for embedded string sources. Comment
+  text is never evaluated as a template; a comment inside a conditional block
+  or loop is emitted exactly as often as the block is. Merged tables are
+  unchanged. Source-stage diagnostic spans index the original text, and
+  rendered-stage spans index the returned text.
+- `tolerant_vars(true)`: `[vars]` is read one assignment at a time. Declarations
+  inside Tera blocks supply load-time bindings (the candidate set is a superset
+  of any one render; a later declaration of a key wins, and the rendered
+  document stays authoritative for the merged result). A value with template
+  syntax outside a string (`port = {{ vars.base + 1 }}`) is typed from its
+  rendered text. A malformed assignment is skipped, so valid and inherited vars
+  still render; it is reported as `DiagnosticKind::SourceToml` (with
+  `recovered: true`) only when the rendered document is itself invalid TOML,
+  next to the `RenderedToml` diagnostic. Such a load still fails and its
+  rendered text is returned in the report; an invalid document is never merged.
+- `capture_bindings(true)`: a deferred expression that also reads load-time
+  names, e.g. `{{ group ~ vars.suffix }}`, is emitted as
+  `{% set vars = {"suffix": "local"} %}{{ group ~ vars.suffix }}`. Tera itself
+  evaluates each statically named attribute (`vars.a.b`, `env["HOME"]`, a
+  `{% set %}` local, a loop variable) when the tag is emitted, so the value the
+  declaring source saw survives sibling includes and the later dispatch. Only
+  the named attributes are captured. A root that exists but lacks the named
+  attribute is bound to an empty map, so the dispatch context cannot supply
+  what the source lacked; a name no source defines is left to the dispatch
+  context. Captured text is the deferred template itself: its rendering at
+  dispatch is equivalent to evaluating the original expression in the
+  declaring source.
+
+`~/` (and `~\` on Windows) include paths always resolve against the home
+directory, never against a `~` directory next to the config.
+
 ## Cargo features
 
 | feature       | default | what it adds |

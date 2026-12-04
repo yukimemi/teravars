@@ -90,6 +90,27 @@ pub fn strip_toml_comments(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Byte ranges of every TOML comment in `text`, from the `#` to the end of its
+/// line (a trailing `\r` included, the `\n` excluded). Removing them yields
+/// exactly [`strip_toml_comments`].
+#[cfg(feature = "merge")]
+pub(crate) fn comment_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    if !text.contains('#') {
+        return ranges;
+    }
+    let mut scanner = Scanner::default();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if let Some(idx) = scanner.scan_line(text, offset, content.len()) {
+            ranges.push(offset + idx..offset + content.len());
+        }
+        offset += line.len();
+    }
+    ranges
+}
+
 #[derive(Default, Clone, Copy)]
 enum State {
     #[default]
