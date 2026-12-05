@@ -21,7 +21,7 @@ tera1-compat = ["merge", "dep:tera1"]
 
 [dependencies]
 tera = "2.4.0"
-tera1 = { package = "tera", version = "1.20.1", optional = true }
+tera1 = { package = "tera", version = "2.4.0", optional = true }
 toml = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
