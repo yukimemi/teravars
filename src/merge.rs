@@ -5,6 +5,8 @@
 mod deferred;
 mod include;
 mod policy;
+#[cfg(feature = "tera1-compat")]
+mod tera1;
 pub use policy::*;
 
 use std::borrow::Cow;
@@ -768,9 +770,12 @@ fn load_source_inner(
                 } else if deferred.active() {
                     deferred.protect(raw_inc, &source_id, false)?;
                 }
-                let rendered_inc = engine.render(raw_inc, extra_ctx).map_err(|e| {
-                    Error::Render(format!("{source_id} include: {}", error_msg(&e)))
-                })?;
+                let rendered_inc = state
+                    .options
+                    .render_template(raw_inc, engine, extra_ctx)
+                    .map_err(|e| {
+                        Error::Render(format!("{source_id} include: {}", error_msg(&e)))
+                    })?;
                 let inc_path = resolve_include_path(&input, &source_id, &rendered_inc)?;
                 Ok((rendered_inc, inc_path))
             })();
