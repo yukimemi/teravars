@@ -216,7 +216,7 @@ fn string_end(text: &str, i: usize) -> usize {
 /// outside strings, Tera tags and brackets.
 fn statement_end(text: &str, start: usize) -> usize {
     let b = text.as_bytes();
-    let mut depth = 0usize;
+    let mut brackets = Vec::new();
     let mut i = start;
     let mut recovery_header = None;
     while i < b.len() {
@@ -226,17 +226,17 @@ fn statement_end(text: &str, start: usize) -> usize {
                 i = tag_end(text, i).unwrap_or(b.len());
             }
             b'[' | b'{' => {
-                depth += 1;
+                brackets.push(b[i]);
                 i += 1;
             }
             b']' | b'}' => {
-                depth = depth.saturating_sub(1);
+                brackets.pop();
                 i += 1;
             }
-            b'\n' if depth == 0 => return i,
-            b'\n' => {
-                // A new assignment cannot be an array element or a
-                // continuation of a TOML inline table.
+            b'\n' if brackets.is_empty() => return i,
+            b'\n' if brackets.last() == Some(&b'[') => {
+                // A new assignment cannot be an array element, but TOML
+                // permits multiline inline tables (including in arrays).
                 let next = text[i + 1..].lines().next().unwrap_or("").trim();
                 if next.starts_with('[') && next.parse::<Table>().is_ok() {
                     recovery_header.get_or_insert(i);

@@ -289,13 +289,18 @@ fn tolerant_extraction_handles_multiline_values_headers_and_dotted_keys() {
         "text = \"\"\"\nline {{ vars.dotted.root }}\n[not a header]\n\"\"\"\n",
         "arr = [\n  'a',\n  'b',\n]\n",
         "inline = { k = 'v' }\n",
+        "settings = {\n  port = 8000,\n  enabled = true\n}\n",
+        "nested = [{\n  port = 9000\n}]\n",
         "[[vars.items]]\nn = 1\n[[vars.items]]\nn = 2\n",
         "[other]\nroot = '{{ vars.dotted.root }}'\nlast = '{{ vars.items | length }}'\n",
+        "port = {{ vars.settings.port }}\nnested_port = {{ vars.nested[0].port }}\n",
     ));
     assert!(report.error.is_none(), "{:?}", report.diagnostics);
     let config = &report.rendered.merged.config;
     assert_eq!(config["other"]["root"].as_str(), Some("r"));
     assert_eq!(config["other"]["last"].as_str(), Some("2"));
+    assert_eq!(config["other"]["port"].as_integer(), Some(8000));
+    assert_eq!(config["other"]["nested_port"].as_integer(), Some(9000));
     assert_eq!(
         config["vars"]["text"].as_str(),
         Some("line r\n[not a header]\n")
