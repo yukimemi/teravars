@@ -17,17 +17,21 @@ tests/consumers/todoke/verify.sh <teravars-rev> <workdir>
   as `../teravars` (todoke depends on it by path).
 - Patch: `todoke-migration.patch` (this directory), applied with
   `git apply --index`.
-- Command: `cargo test --all-targets`.
+- Command: `cargo test --all-targets -- --test-threads=4`.
 
 ## Result
 
-Run against teravars commit `3b4d2b5` on Windows:
+Run against teravars commit `899d7ad7a6958445a8424cdd8722aed289dc2737`
+on Windows, after the review fixes. The same migration patch applied without
+changes; the legacy-loader absence check and all consumer tests passed.
 
 | suite | result |
 |-------|--------|
 | todoke unit tests (`config`, `template`, `matcher`, `registry`, ...) | 110 passed, 0 failed |
 | todoke CLI tests (`tests/cli.rs`, unchanged) | 22 passed, 0 failed |
-| teravars `cargo test --all-features` | 73 lib + 22 + 22 + 65 + 5 integration + 6 doc, 0 failed |
+| teravars focused merge integration tests (all features) | 94 passed, 0 failed |
+| teravars merge unit tests (all features) | 23 passed, 0 failed |
+| teravars Clippy (all features, library, `-D warnings`) | passed |
 
 Not run: Linux / macOS (the CI matrix covers them), todoke's clippy/fmt gate.
 The Windows-only teravars test `backslash_home_include_resolves_against_home_on_windows`
