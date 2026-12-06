@@ -17,11 +17,9 @@ std-helpers = ["dep:dirs"]
 shell = []
 merge = ["dep:toml_parser", "dep:dirs", "dep:same-file"]
 tracing = ["dep:tracing"]
-tera1-compat = ["merge", "dep:tera1"]
 
 [dependencies]
 tera = "2.4.0"
-tera1 = { package = "tera", version = "1.20.1", optional = true }
 toml = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
