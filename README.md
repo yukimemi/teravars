@@ -371,9 +371,8 @@ templated keys/headers are not supported. There is no per-source rendered
 text in this mode, because only final merged values are rendered. Raw vars
 remain in `merged.config["vars"]`; with `preserve_unresolved(true)`, strings
 that fail rendering are retained. Explicitly deferred runtime names/functions
-are retained independently, not partially evaluated. This preserves Tera 1
-launch-time syntax such as `args_list.0` for a consumer's own runtime engine;
-it does not make Tera 2 evaluate Tera 1 syntax.
+are retained independently, not partially evaluated. This preserves runtime
+template syntax such as `args_list.0` verbatim for the consumer's own renderer.
 
 The three compatibility options are independent and disabled by default.
 `independent_roots(true)` allows filesystem aliases and shared includes to
@@ -387,53 +386,23 @@ surrounding literal text when no output or control tags occur outside comments.
 Mixed templates still follow the normal render and deferral rules. Both
 string-rendering options require `MergeBeforeRender`.
 
-### Tera 1 compatible string rendering (feature `tera1-compat`)
+### Whole-value runtime deferral
 
-Consumers migrating from Tera 1 (shun) hit syntax Tera 2 rejects, for example
-`{% set items = ["a", "b"] %}{{ items.0 }}`. With the `tera1-compat` feature,
-`LoadOptions::tera1_compat(true)` renders decoded string values and include
-paths with the native Tera 1 engine (an optional `tera` 1.x dependency)
-instead of Tera 2.
-No expression is rewritten: dotted numeric indices, bracket indexing, nested
-access, `as_str`, `date` and `now()` behave as Tera 1 defines them, and string
-literals, comments and `{% raw %}` are untouched by construction.
+For Shun's native load-time name check, opt in to `whole_value_deferral(true)`.
+This option requires `MergeBeforeRender` and is disabled by default.
 
 ```rust,ignore
 let options = LoadOptions::new()
     .with_render_mode(RenderMode::MergeBeforeRender)
-    .preserve_unresolved(true)
     .defer("args")
-    .whole_value_deferral(true)
-    .tera1_compat(true);
+    .whole_value_deferral(true);
 ```
 
-Deferral, `preserve_unresolved`, `raw_vars_single_pass` and
-`preserve_comment_only` keep deciding *whether* a string renders; the Tera 1
-renderer only changes *how*. A string that is not deferred renders at load
-time, so a bare `{{ now() }}` is evaluated at load (as in Tera 1);
-`defer_function("now")` keeps it for launch time. Both `tera1_compat` and
-`whole_value_deferral` require `MergeBeforeRender` and are off by default.
-
-For Shun's native load-time name check, opt in to `whole_value_deferral(true)`.
 It matches deferred names and prefixes throughout decoded strings, including
 literal text (`args {{ now() }}`), quoted arguments, comments and raw blocks.
 Identifier boundaries are Unicode-aware and member names immediately after
 a dot are excluded (`vars.args`). Without this option, names are detected
 only inside tags. Function deferral continues to detect calls inside tags.
-
-Limitations:
-
-- Only Tera 1 builtins exist. Functions, filters and tests registered on the
-  `Engine` (including the `std-helpers` such as `env()`, `hash`) are not
-  available to compat-rendered strings.
-- The Tera 1 context is built from the identifiers occurring in each string,
-  looked up in the Tera 2 context and `[vars]`; values are copied through
-  serialization.
-- `include` paths use only the extra context, as in the default mode; runtime
-  include paths remain errors. Document-level templates are not supported in
-  merge-before-render mode.
-- Verified against Tera 1.20 by `tests/tera1_compat.rs`; shun's own suite has
-  not been run against this option.
 
 ### Render-before-merge policies (per-source mode)
 
@@ -491,7 +460,6 @@ directory, never against a `~` directory next to the config.
 | `std-helpers` | yes     | functions: `env(name, default?)`, `home()`, `is_windows()`, `is_linux()`, `is_mac()`. filters: `\| hash`, `\| port_offset(start, range)` |
 | `shell`       | no      | `ps()` / `psf()` (Windows), `bash()` / `bashf()` (Unix) |
 | `merge`       | no      | `load_merged()` / `discover_config_files()` — yui/shun-style multi-file config loading |
-| `tera1-compat`| no      | `LoadOptions::tera1_compat` — render merge-before-render strings with native Tera 1 (implies `merge`) |
 | `tracing`     | no      | emit `tracing` events from internal operations |
 
 The point: today, every yukimemi/* tool that consumes a TOML config

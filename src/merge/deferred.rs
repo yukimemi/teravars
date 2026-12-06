@@ -32,8 +32,6 @@ pub struct LoadOptions {
     raw_vars_single_pass: bool,
     preserve_comment_only: bool,
     whole_value_deferral: bool,
-    #[cfg(feature = "tera1-compat")]
-    tera1_compat: bool,
     preserve_comments: bool,
     tolerant_vars: bool,
     capture_bindings: bool,
@@ -129,21 +127,6 @@ impl LoadOptions {
     /// Deferred functions still match calls inside template tags.
     pub fn whole_value_deferral(mut self, enabled: bool) -> Self {
         self.whole_value_deferral = enabled;
-        self
-    }
-
-    /// In merge-before-render mode, render decoded string values with the
-    /// native Tera 1 engine instead of Tera 2, so Tera 1 templates (dotted
-    /// numeric indices like `items.0`, `as_str`, Tera 1 `now()` / `date`)
-    /// behave as they do in a Tera 1 consumer.
-    ///
-    /// Deferral options still decide *whether* a string is rendered; this only
-    /// changes *how*. Only Tera 1 builtins are available: functions, filters
-    /// and tests registered on the [`Engine`](crate::Engine) are not.
-    /// Include paths use the same renderer, with the extra context.
-    #[cfg(feature = "tera1-compat")]
-    pub fn tera1_compat(mut self, enabled: bool) -> Self {
-        self.tera1_compat = enabled;
         self
     }
 
@@ -383,7 +366,7 @@ impl LoadOptions {
         {
             return Ok(None);
         }
-        let rendered = match self.render_template(s, engine, ctx) {
+        let rendered = match engine.render(s, ctx) {
             Ok(rendered) => rendered,
             Err(_) if self.preserve_unresolved => return Ok(None),
             Err(err) => return Err(err),
@@ -391,19 +374,6 @@ impl LoadOptions {
         // Do not partially expand a mixed value whose runtime dependency
         // arrived indirectly through a variable.
         Ok((self.raw_vars_single_pass || !self.runtime_template(&rendered)).then_some(rendered))
-    }
-
-    pub(super) fn render_template(
-        &self,
-        text: &str,
-        engine: &mut crate::Engine,
-        ctx: &tera::Context,
-    ) -> Result<String> {
-        #[cfg(feature = "tera1-compat")]
-        if self.tera1_compat {
-            return super::tera1::render(text, ctx);
-        }
-        engine.render(text, ctx)
     }
 
     fn validate(&self) -> Result<()> {
@@ -427,12 +397,6 @@ impl LoadOptions {
         if !self.functions.is_empty() && self.render_mode != RenderMode::MergeBeforeRender {
             return Err(Error::Extract(
                 "deferred functions require MergeBeforeRender mode".into(),
-            ));
-        }
-        #[cfg(feature = "tera1-compat")]
-        if self.tera1_compat && self.render_mode != RenderMode::MergeBeforeRender {
-            return Err(Error::Extract(
-                "tera1_compat requires MergeBeforeRender mode".into(),
             ));
         }
         if self.whole_value_deferral && self.render_mode != RenderMode::MergeBeforeRender {

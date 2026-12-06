@@ -3,8 +3,9 @@
 use std::fs;
 use tempfile::TempDir;
 use teravars::{
-    ConfigSource, Context, DiagnosticKind, Engine, Error, LoadOptions, VarsScope,
-    load_merged_rendered, load_merged_report, load_merged_with,
+    ConfigSource, Context, DiagnosticKind, Engine, Error, LoadOptions, MergePolicy, RenderMode,
+    VarsScope, load_merged_rendered, load_merged_report, load_merged_sources_with,
+    load_merged_with,
 };
 
 #[test]
@@ -353,7 +354,6 @@ fn nested_home_relative_includes() {
 
 #[test]
 fn merge_before_render_recovery_rolls_back_failed_root_and_include_visits() {
-    use teravars::{MergePolicy, RenderMode};
     let dir = TempDir::new().unwrap();
     let child = dir.path().join("child.toml");
     let malformed = dir.path().join("malformed.toml");
@@ -394,7 +394,6 @@ fn merge_before_render_recovery_rolls_back_failed_root_and_include_visits() {
 
 #[test]
 fn final_render_failure_is_fatal_after_recovered_source_error() {
-    use teravars::RenderMode;
     let report = load_merged_report(
         [
             ConfigSource::string("base", "command = '{{ missing }}'\n"),
@@ -413,7 +412,6 @@ fn final_render_failure_is_fatal_after_recovered_source_error() {
 }
 
 fn legacy_options() -> LoadOptions {
-    use teravars::{MergePolicy, RenderMode};
     LoadOptions::new()
         .with_render_mode(RenderMode::MergeBeforeRender)
         .default_merge_policy(MergePolicy::Replace)
@@ -608,4 +606,74 @@ fn string_compatibility_options_require_merge_before_render() {
         );
         assert!(matches!(report.error, Some(Error::Extract(_))));
     }
+}
+
+fn whole_options() -> LoadOptions {
+    LoadOptions::new()
+        .with_render_mode(RenderMode::MergeBeforeRender)
+        .preserve_unresolved(true)
+        .raw_vars_single_pass(true)
+        .preserve_comment_only(true)
+        .defer("args")
+        .defer("args_list")
+        .defer_prefix("file_")
+}
+
+#[test]
+fn whole_value_deferral_matches_shun_load_time_boundaries() {
+    let options = whole_options();
+    let load = |options: &LoadOptions, template: &str| {
+        let source = format!(
+            "[vars]\nargs = 'member'\nfile_path = 'path'\n[app]\nvalue = '''{template}'''\n"
+        );
+        let merged = load_merged_sources_with(
+            [ConfigSource::string("base", source)],
+            &mut Engine::new(),
+            &Context::new(),
+            options,
+        )
+        .unwrap();
+        merged.config["app"]["value"].as_str().unwrap().to_owned()
+    };
+    let whole = options.clone().whole_value_deferral(true);
+    for template in [
+        "args {{ now() }}",
+        "{{ now() }} args_list",
+        "{{ 'args' }} {{ 42 }}",
+        "{# args #}{{ 42 }}",
+        "{% raw %}file_path{% endraw %}{{ 42 }}",
+        "file_path {{ 42 }}",
+        "args.0 {{ 42 }}",
+        "日本語 args {{ 42 }}",
+        "{{ args_list.0 }}",
+    ] {
+        assert_eq!(load(&whole, template), template, "{template}");
+    }
+    for (template, expected) in [
+        ("{{ vars.args }} {{ vars.file_path }}", "member path"),
+        (".args {{ 42 }}", ".args 42"),
+        ("argsx {{ 42 }}", "argsx 42"),
+        ("my_args {{ 42 }}", "my_args 42"),
+        ("日本語args {{ 42 }}", "日本語args 42"),
+        ("args日本語 {{ 42 }}", "args日本語 42"),
+    ] {
+        assert_eq!(load(&whole, template), expected, "{template}");
+    }
+    assert_eq!(load(&options, "args {{ 42 }}"), "args 42");
+    let deferred = whole.defer_function("now");
+    assert_eq!(load(&deferred, "{{ now() }}"), "{{ now() }}");
+    assert_eq!(load(&deferred, "{{ vars.args }}"), "member");
+}
+
+#[test]
+fn whole_value_deferral_requires_merge_before_render() {
+    let report = load_merged_report(
+        [ConfigSource::string("base", "value = '{{ 42 }}'")],
+        &mut Engine::new(),
+        &Context::new(),
+        &LoadOptions::new().whole_value_deferral(true),
+    );
+    let err = report.error.unwrap();
+    assert!(matches!(err, Error::Extract(_)));
+    assert!(err.to_string().contains("whole_value_deferral"), "{err}");
 }
