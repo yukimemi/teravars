@@ -854,7 +854,12 @@ fn load_source_inner(
     let extracted_source = raw.as_ref();
     let tolerated = (state.options.tolerates_vars()
         && state.options.render_mode() == RenderMode::PerSource)
-        .then(|| tolerant::extract_selected(&raw, engine, extra_ctx, &state.vars, state.options));
+        .then(|| {
+            let mut extracted =
+                tolerant::extract_selected(&raw, engine, extra_ctx, &state.vars, state.options);
+            extracted.shift_paths(&state.vars, state.options);
+            extracted
+        });
     let rewritten = include_paths.replacement(&raw, &rendered_paths);
     let raw = rewritten.as_deref().unwrap_or(&raw);
     if state.options.render_mode() == RenderMode::MergeBeforeRender {

@@ -259,6 +259,29 @@ fn conditional_declarations_supply_load_time_bindings() {
 }
 
 #[test]
+fn typed_condition_selects_same_branch_as_document_render() {
+    let report = text(
+        "[vars]\nenabled = {{ false }}\n{% if vars.enabled %}\nmode = 'on'\n{% else %}\nmode = 'off'\n{% endif %}\n[t]\nmode = '{{ vars.mode }}'\n",
+    );
+    assert!(report.error.is_none(), "{:?}", report.diagnostics);
+    let merged = &report.rendered.merged;
+    assert_eq!(merged.vars["mode"].as_str(), Some("off"));
+    assert_eq!(merged.config["t"]["mode"].as_str(), Some("off"));
+}
+
+#[test]
+fn typed_array_table_values_keep_their_own_indices() {
+    let report = text(
+        "[[vars.items]]\nn = [{{ 1 }}]\n[[vars.items]]\nn = [{{ 2 }}, 3]\n[[vars.items]]\nn = '[4]'\n[t]\nfirst = {{ vars.items[0].n | length }}\nsecond = {{ vars.items[1].n | length }}\nthird = {{ vars.items[2].n | length }}\n",
+    );
+    assert!(report.error.is_none(), "{:?}", report.diagnostics);
+    let t = &report.rendered.merged.config["t"];
+    assert_eq!(t["first"].as_integer(), Some(1));
+    assert_eq!(t["second"].as_integer(), Some(2));
+    assert_eq!(t["third"].as_integer(), Some(3));
+}
+
+#[test]
 fn tolerant_extraction_handles_multiline_values_headers_and_dotted_keys() {
     let report = text(concat!(
         "[vars]\n",

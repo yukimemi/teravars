@@ -23,15 +23,38 @@ use crate::comments::{comment_ranges, tera_tag_end};
 pub(super) struct Extracted {
     pub(super) vars: Table,
     /// Paths (below `vars`) whose candidate is an unrendered template.
-    pub(super) typed: Vec<Vec<String>>,
+    pub(super) typed: Vec<TypedPath>,
     /// Malformed statements. Spans index the text given to [`extract`].
     pub(super) errors: Vec<(toml::de::Error, Range<usize>)>,
 }
+
+pub(super) type TypedPath = Vec<(String, Option<usize>)>;
 
 enum Target {
     Root,
     Vars(Vec<String>),
     Skip,
+}
+
+impl Extracted {
+    pub(super) fn shift_paths(&mut self, inherited: &Table, options: &super::LoadOptions) {
+        if options.policy("vars") != super::MergePolicy::DeepRecursive {
+            return;
+        }
+        for path in &mut self.typed {
+            let mut current = inherited;
+            for (key, index) in path {
+                match (current.get(key), index) {
+                    (Some(Value::Table(table)), None) => current = table,
+                    (Some(Value::Array(items)), Some(index)) => {
+                        *index += items.len();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn extract(text: &str) -> Extracted {
@@ -125,8 +148,16 @@ pub(super) fn extract_selected(
         return collect(&blank, &statements);
     }
     let mut seed = inherited.clone();
-    let candidates = collect(&blank, unconditional.iter().map(|&i| &statements[i]));
+    let mut candidates = collect(&blank, unconditional.iter().map(|&i| &statements[i]));
+    candidates.shift_paths(inherited, options);
     options.merge_vars(&mut seed, candidates.vars);
+    if candidates.typed.is_empty() {
+        let _ = crate::vars::resolve_in_context(&mut seed, engine, extra);
+    } else {
+        let _ = resolve_typed(&mut seed, extra, &candidates.typed, |s, ctx, _| {
+            engine.render(s, ctx)
+        });
+    }
     let mut ctx = extra.clone();
     ctx.insert("vars", &seed);
     match engine.render(&projection, &ctx) {
@@ -411,10 +442,32 @@ fn assignment(text: &str, span: Range<usize>, target: &Target, out: &mut Extract
                 let Value::Table(table) = value else {
                     return;
                 };
-                let typed: Vec<String> = match target {
-                    Target::Vars(base) => base.iter().cloned().chain(leaf).collect(),
-                    _ => leaf.into_iter().skip(1).collect(),
-                };
+                let mut typed = Vec::new();
+                if let Target::Vars(base) = target {
+                    let mut current = &out.vars;
+                    for key in base {
+                        let index = match current.get(key) {
+                            Some(Value::Array(items)) => {
+                                let Some((i, Value::Table(t))) =
+                                    items.iter().enumerate().next_back()
+                                else {
+                                    return;
+                                };
+                                current = t;
+                                Some(i)
+                            }
+                            Some(Value::Table(t)) => {
+                                current = t;
+                                None
+                            }
+                            _ => return,
+                        };
+                        typed.push((key.clone(), index));
+                    }
+                    typed.extend(leaf.into_iter().map(|k| (k, None)));
+                } else {
+                    typed.extend(leaf.into_iter().skip(1).map(|k| (k, None)));
+                }
                 if !typed.is_empty() {
                     out.typed.push(typed);
                 }
@@ -476,7 +529,7 @@ pub(super) fn typed_value(rendered: &str) -> Option<Value> {
 pub(super) fn resolve_typed(
     vars: &mut Table,
     extra: &tera::Context,
-    paths: &[Vec<String>],
+    paths: &[TypedPath],
     mut render: impl FnMut(&str, &tera::Context, usize) -> crate::Result<String>,
 ) -> crate::Result<()> {
     let original = vars.clone();
@@ -513,21 +566,21 @@ pub(super) fn resolve_typed(
 }
 
 /// Replace rendered template candidates by their typed value.
-pub(super) fn retype(vars: &mut Table, paths: &[Vec<String>]) {
-    fn at(table: &mut Table, path: &[String]) {
+pub(super) fn retype(vars: &mut Table, paths: &[TypedPath]) {
+    fn at(table: &mut Table, path: &[(String, Option<usize>)]) {
         match path {
             [] => {}
-            [last] => {
+            [(last, None)] => {
                 if let Some(Value::String(text)) = table.get(last)
                     && let Some(value) = typed_value(text)
                 {
                     table.insert(last.clone(), value);
                 }
             }
-            [head, rest @ ..] => match table.get_mut(head) {
-                Some(Value::Table(t)) => at(t, rest),
-                Some(Value::Array(items)) => {
-                    if let Some(Value::Table(t)) = items.last_mut() {
+            [(head, index), rest @ ..] => match (table.get_mut(head), index) {
+                (Some(Value::Table(t)), None) => at(t, rest),
+                (Some(Value::Array(items)), Some(index)) => {
+                    if let Some(Value::Table(t)) = items.get_mut(*index) {
                         at(t, rest);
                     }
                 }
@@ -609,7 +662,10 @@ mod tests {
         );
         assert_eq!(out.vars["tail"].as_integer(), Some(1));
         assert!(!out.vars.contains_key("bad") && !out.vars.contains_key("ignored"));
-        assert_eq!(out.typed, [vec!["port"], vec!["pick"]]);
+        assert_eq!(
+            out.typed,
+            [vec![("port".into(), None)], vec![("pick".into(), None)]]
+        );
         assert_eq!(out.errors.len(), 1);
         let (err, span) = &out.errors[0];
         assert_eq!(&text[span.clone()], "bad = ???");
@@ -625,9 +681,9 @@ mod tests {
         retype(
             &mut vars,
             &[
-                vec!["a".into()],
-                vec!["b".into()],
-                vec!["t".into(), "c".into()],
+                vec![("a".into(), None)],
+                vec![("b".into(), None)],
+                vec![("t".into(), None), ("c".into(), None)],
             ],
         );
         assert_eq!(vars["a"].as_integer(), Some(1));

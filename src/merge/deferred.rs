@@ -208,7 +208,7 @@ impl LoadOptions {
         self.recover
     }
 
-    fn policy(&self, key: &str) -> MergePolicy {
+    pub(super) fn policy(&self, key: &str) -> MergePolicy {
         self.merge_policies
             .get(key)
             .copied()
@@ -1029,7 +1029,7 @@ impl<'a> Deferred<'a> {
         ctx: &tera::Context,
         source: &SourceId,
         best_effort: bool,
-        (classified, typed): (Option<&Table>, &[Vec<String>]),
+        (classified, typed): (Option<&Table>, &[super::tolerant::TypedPath]),
     ) -> Result<()> {
         if !self.active() && typed.is_empty() {
             let result = crate::vars::resolve_in_context(vars, engine, ctx);
