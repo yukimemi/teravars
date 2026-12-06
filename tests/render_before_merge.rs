@@ -209,6 +209,16 @@ fn unterminated_array_does_not_hide_following_vars() {
 }
 
 #[test]
+fn unterminated_inline_table_does_not_hide_following_vars() {
+    let report = text("[vars]\nbroken = {\nok = 'fine'\n[t]\nv = '{{ vars.ok }}'\n");
+    assert!(report.error.is_some());
+    assert!(only_root(&report).contains("v = 'fine'"));
+    let diagnostic = report.diagnostics.iter().find(|d| d.recovered).unwrap();
+    assert!(matches!(diagnostic.kind, DiagnosticKind::SourceToml(_)));
+    assert_eq!(diagnostic.location.line, Some(2));
+}
+
+#[test]
 fn expanded_include_keeps_original_vars_diagnostic_offsets() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("a.toml"), "a = 1\n").unwrap();

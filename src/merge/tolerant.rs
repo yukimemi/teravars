@@ -218,7 +218,8 @@ fn statement_end(text: &str, start: usize) -> usize {
     let b = text.as_bytes();
     let mut brackets = Vec::new();
     let mut i = start;
-    let mut recovery_header = None;
+    // Recovery candidates belong to their open container and are discarded
+    // when it closes, so valid multiline inline tables remain intact.
     while i < b.len() {
         match b[i] {
             b'"' | b'\'' => i = string_end(text, i),
@@ -226,7 +227,7 @@ fn statement_end(text: &str, start: usize) -> usize {
                 i = tag_end(text, i).unwrap_or(b.len());
             }
             b'[' | b'{' => {
-                brackets.push(b[i]);
+                brackets.push((b[i], None));
                 i += 1;
             }
             b']' | b'}' => {
@@ -234,24 +235,31 @@ fn statement_end(text: &str, start: usize) -> usize {
                 i += 1;
             }
             b'\n' if brackets.is_empty() => return i,
-            b'\n' if brackets.last() == Some(&b'[') => {
-                // A new assignment cannot be an array element, but TOML
-                // permits multiline inline tables (including in arrays).
+            b'\n' => {
+                let (opener, recovery) = brackets.last_mut().unwrap();
                 let next = text[i + 1..].lines().next().unwrap_or("").trim();
                 if next.starts_with('[') && next.parse::<Table>().is_ok() {
-                    recovery_header.get_or_insert(i);
+                    recovery.get_or_insert(i);
                 }
                 if split_key(next)
                     .is_some_and(|eq| format!("{}= 0", &next[..eq]).parse::<Table>().is_ok())
                 {
-                    return recovery_header.unwrap_or(i);
+                    let candidate = *recovery.get_or_insert(i);
+                    // Assignments are legal inside inline tables, not arrays.
+                    if *opener == b'[' {
+                        return candidate;
+                    }
                 }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    recovery_header.unwrap_or(b.len())
+    brackets
+        .iter()
+        .filter_map(|(_, recovery)| *recovery)
+        .min()
+        .unwrap_or(b.len())
 }
 
 fn parse(text: &str, span: &Range<usize>) -> Result<Table, (toml::de::Error, Range<usize>)> {
