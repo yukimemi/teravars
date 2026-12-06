@@ -32,24 +32,34 @@ impl Includes {
         if self.paths.as_slice() == paths {
             return None;
         }
+        let value = &text[span.clone()];
+        let blanked = super::tolerant::blank_tera_comments(value);
         let mut replacement = String::with_capacity(text.len());
+        let mut pos = 0;
         replacement.push_str(&text[..span.start]);
-        replacement.push('[');
-        for (i, path) in paths.iter().enumerate() {
-            if i != 0 {
-                replacement.push_str(", ");
-            }
+        let strings = Tokens::new(&blanked).filter(|token| {
+            matches!(
+                token.kind,
+                TokenKind::BasicString
+                    | TokenKind::LiteralString
+                    | TokenKind::MlBasicString
+                    | TokenKind::MlLiteralString
+            )
+        });
+        for (token, path) in strings.zip(paths) {
+            let start = token.end - token.raw.len();
+            replacement.push_str(&value[pos..start]);
             encode_string(&mut replacement, path);
-        }
-        for line in text[span.clone()].split_inclusive('\n') {
-            if line.ends_with("\r\n") {
-                replacement.push_str("\r\n");
-            } else if line.ends_with('\n') {
-                replacement.push('\n');
+            for line in value[start..token.end].split_inclusive('\n') {
+                if line.ends_with("\r\n") {
+                    replacement.push_str("\r\n");
+                } else if line.ends_with('\n') {
+                    replacement.push('\n');
+                }
             }
+            pos = token.end;
         }
-        replacement.push(']');
-        replacement.push_str(&text[span.end..]);
+        replacement.push_str(&text[span.start + pos..]);
         Some(replacement)
     }
 
@@ -259,7 +269,8 @@ pub(super) fn extract_include_paths(
         let raw = &text[span.clone()];
         let value = raw.trim_matches([' ', '\t', '\r', '\n']);
         let start = span.start + raw.len() - raw.trim_start_matches([' ', '\t', '\r', '\n']).len();
-        let paths = ValueDeserializer::parse(value)
+        let blanked = super::tolerant::blank_tera_comments(value);
+        let paths = ValueDeserializer::parse(&blanked)
             .and_then(Vec::<String>::deserialize)
             .map_err(|err| {
                 IncludeScanError::Invalid(invalid(source, name, err), start..start + value.len())
