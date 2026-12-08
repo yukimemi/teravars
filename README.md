@@ -39,6 +39,47 @@ let cfg: MyConfig = toml::from_str(&rendered)?;
 last partially-resolved state — callers that prefer resilience over
 strictness can `if let Err(_)` and continue with what's there.
 
+## Official Tera contrib helpers
+
+Enable only the groups your application needs, without depending directly on
+Tera or [tera-contrib](https://docs.rs/tera-contrib/0.3.0/tera_contrib/):
+
+```toml
+teravars = { version = "0.13", features = ["date", "urlencode"] }
+```
+
+`Engine::new()` and `Engine::default()` register the enabled helpers before
+rendering. `Engine::new_minimal()` always has only Tera's built-ins.
+The default feature remains `std-helpers`; `shell` is independent.
+Rust 1.86 or newer is required for compatibility with the date group's
+ICU dependencies.
+
+Use `contrib` to enable all nine groups:
+
+| Feature | Functions | Filters | Tests |
+| --- | --- | --- | --- |
+| `date` | `now` | `date` | `before`, `after` |
+| `urlencode` | | `urlencode`, `urlencode_strict` | |
+| `regex` | | `striptags`, `spaceless`, `regex_replace` | `matching` |
+| `base64` | | `b64_encode`, `b64_decode` | |
+| `json` | | `json_encode` | |
+| `rand` | `get_random` | `shuffle` | |
+| `slug` | | `slug` | |
+| `format` | | `format` | |
+| `filesize_format` | | `filesize_format` | |
+
+For example, templates can use:
+
+```jinja
+{{ now() | date(format="%Y-%m-%d") }}
+{{ now() | date(format="%Y-%m-%d", timezone="Asia/Tokyo") }}
+https://www.google.com/search?q={{ args | urlencode }}
+```
+
+The official `urlencode` preserves `/`; `urlencode_strict` encodes it too.
+Time-dependent and random helpers are not guaranteed to be stable across
+renders; avoid relying on them for fixed-point convergence in `resolve`.
+
 ## Comments are inert
 
 A config file's `#` comments are stripped before Tera ever sees them, so a

@@ -2,7 +2,7 @@
 name = "teravars"
 version = "0.12.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.86"
 authors = ["yukimemi <yukimemi@gmail.com>"]
 license = "MIT"
 description = "Tera templating + smart [vars] handling for self-rendering TOML configs"
@@ -11,15 +11,29 @@ readme = "README.md"
 categories = ["template-engine", "config"]
 keywords = ["tera", "template", "toml", "config"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["std-helpers"]
 std-helpers = ["dep:dirs"]
 shell = []
 merge = ["dep:toml_parser", "dep:dirs", "dep:same-file"]
 tracing = ["dep:tracing"]
+date = ["dep:tera-contrib", "tera-contrib/date"]
+urlencode = ["dep:tera-contrib", "tera-contrib/urlencode"]
+regex = ["dep:tera-contrib", "tera-contrib/regex"]
+base64 = ["dep:tera-contrib", "tera-contrib/base64"]
+json = ["dep:tera-contrib", "tera-contrib/json"]
+rand = ["dep:tera-contrib", "tera-contrib/rand"]
+slug = ["dep:tera-contrib", "tera-contrib/slug"]
+format = ["dep:tera-contrib", "tera-contrib/format"]
+filesize_format = ["dep:tera-contrib", "tera-contrib/filesize_format"]
+contrib = ["date", "urlencode", "regex", "base64", "json", "rand", "slug", "format", "filesize_format"]
 
 [dependencies]
 tera = "2.4.0"
+tera-contrib = { version = "0.3.0", optional = true, default-features = false }
 toml = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"

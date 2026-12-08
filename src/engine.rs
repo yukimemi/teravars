@@ -9,12 +9,15 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Create an engine with Tera built-ins and all feature-enabled helpers,
+    /// including the optional official `tera-contrib` groups.
     pub fn new() -> Self {
         let mut tera = Tera::default();
         helpers::register_default(&mut tera);
         Self { tera }
     }
 
+    /// Create an engine with only Tera built-ins, regardless of Cargo features.
     pub fn new_minimal() -> Self {
         Self {
             tera: Tera::default(),
