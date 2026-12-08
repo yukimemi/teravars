@@ -2,6 +2,33 @@
 //!
 //! See `README.md` and `ROADMAP.md` for the design rationale and migration plan.
 //!
+//! # Optional official Tera helpers
+//!
+//! [`Engine::new`] registers the enabled groups from
+//! [tera-contrib](https://docs.rs/tera-contrib/0.3.0/tera_contrib/):
+//!
+//! - `date`: `now()`, `date`, `before`, `after`
+//! - `urlencode`: `urlencode`, `urlencode_strict`
+//! - `regex`: `striptags`, `spaceless`, `regex_replace`, `matching`
+//! - `base64`: `b64_encode`, `b64_decode`
+//! - `json`: `json_encode`
+//! - `rand`: `get_random()`, `shuffle`
+//! - `slug`: `slug`
+//! - `format`: `format`
+//! - `filesize_format`: `filesize_format`
+//!
+//! `contrib` enables all nine groups. They are independent of `std-helpers`
+//! (enabled by default) and `shell`. [`Engine::new_minimal`] registers none
+//! of these optional helpers. For example, with `date` and `urlencode`:
+//!
+//! ```text
+//! {{ now() | date(format="%Y-%m-%d", timezone="Asia/Tokyo") }}
+//! {{ args | urlencode }}
+//! ```
+//!
+//! Time-dependent and random helpers may vary between renders; do not rely
+//! on them for fixed-point convergence in [`resolve`].
+//!
 //! # Quickstart
 //!
 //! ```

@@ -1,5 +1,7 @@
 use tera::Tera;
 
+mod contrib;
+
 #[cfg(feature = "std-helpers")]
 mod env;
 #[cfg(feature = "std-helpers")]
@@ -10,7 +12,7 @@ mod os;
 mod shell;
 
 pub(crate) fn register_default(tera: &mut Tera) {
-    let _ = tera;
+    contrib::register(tera);
 
     #[cfg(feature = "std-helpers")]
     {
