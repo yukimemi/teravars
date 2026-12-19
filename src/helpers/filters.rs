@@ -1,11 +1,36 @@
-//! Numeric filters: stable string hashing + port-range mapping.
+//! Numeric and path filters for templates.
 //!
 //! These exist so callers can write
 //! `[vars] dev_port = "{{ vcs.branch | hash | port_offset(start=3000, range=1000) }}"`
 //! and get a deterministic, collision-resistant port per branch — the
 //! canonical "every worktree fights for :3000" problem.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use tera::{Error, Kwargs, State, TeraResult, Value};
+
+pub(super) fn path_file_name(value: &str, _kwargs: Kwargs, _state: &State) -> TeraResult<Value> {
+    Ok(path_component(Path::new(value).file_name()))
+}
+
+pub(super) fn path_file_stem(value: &str, _kwargs: Kwargs, _state: &State) -> TeraResult<Value> {
+    Ok(path_component(Path::new(value).file_stem()))
+}
+
+pub(super) fn path_extension(value: &str, _kwargs: Kwargs, _state: &State) -> TeraResult<Value> {
+    Ok(path_component(Path::new(value).extension()))
+}
+
+pub(super) fn path_parent(value: &str, _kwargs: Kwargs, _state: &State) -> TeraResult<Value> {
+    Ok(path_component(
+        Path::new(value).parent().map(Path::as_os_str),
+    ))
+}
+
+fn path_component(component: Option<&OsStr>) -> Value {
+    Value::from(component.and_then(OsStr::to_str).unwrap_or_default())
+}
 
 /// FNV-1a 64-bit hash of a string. Pure Rust, no dependencies, deterministic
 /// across platforms / processes / versions (the constants are part of the
@@ -56,6 +81,50 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use tera::Context;
+
+    fn render_path_filters(engine: &mut crate::Engine, path: &str) -> String {
+        let mut context = Context::new();
+        context.insert("path", path);
+        engine
+            .render(
+                concat!(
+                    "{{ path | path_file_name }};",
+                    "{{ path | path_file_stem }};",
+                    "{{ path | path_extension }};",
+                    "{{ path | path_parent }}",
+                ),
+                &context,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn path_filters_render_components_and_missing_parts() {
+        let mut engine = crate::Engine::new();
+        for (path, expected) in [
+            (
+                "nested/sub/archive.tar.gz",
+                "archive.tar.gz;archive.tar;gz;nested/sub",
+            ),
+            ("nested/.gitignore", ".gitignore;.gitignore;;nested"),
+            ("LICENSE", "LICENSE;LICENSE;;"),
+            ("/", ";;;"),
+        ] {
+            assert_eq!(render_path_filters(&mut engine, path), expected, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_filters_render_native_windows_path() {
+        assert_eq!(
+            render_path_filters(
+                &mut crate::Engine::new(),
+                r"C:\Users\example\archive.tar.gz",
+            ),
+            r"archive.tar.gz;archive.tar;gz;C:\Users\example",
+        );
+    }
 
     fn state<'a>(ctx: &'a Context) -> State<'a> {
         State::new(ctx)
