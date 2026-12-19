@@ -39,6 +39,24 @@ let cfg: MyConfig = toml::from_str(&rendered)?;
 last partially-resolved state — callers that prefer resilience over
 strictness can `if let Err(_)` and continue with what's there.
 
+## Path filters
+
+The default `std-helpers` feature provides four filters for path strings:
+
+| Filter | Result for `nested/sub/archive.tar.gz` |
+| --- | --- |
+| `path_file_name` | `archive.tar.gz` |
+| `path_file_stem` | `archive.tar` |
+| `path_extension` | `gz` |
+| `path_parent` | `nested/sub` |
+
+For example, `{{ file_path | path_file_stem }}` displays the filename without
+its final extension. Extensions have no leading dot, and a dotfile such as
+`.gitignore` has no extension. Missing components render as an empty string,
+including the parent of a bare filename. The filters follow the host platform's
+path rules (for example, `\` is a separator on Windows) and do not access the
+filesystem.
+
 ## Official Tera contrib helpers
 
 Enable only the groups your application needs, without depending directly on
@@ -498,7 +516,7 @@ directory, never against a `~` directory next to the config.
 
 | feature       | default | what it adds |
 |---------------|---------|--------------|
-| `std-helpers` | yes     | functions: `env(name, default?)`, `home()`, `is_windows()`, `is_linux()`, `is_mac()`. filters: `\| hash`, `\| port_offset(start, range)` |
+| `std-helpers` | yes     | functions: `env(name, default?)`, `home()`, `is_windows()`, `is_linux()`, `is_mac()`. filters: `\| hash`, `\| port_offset(start, range)`, [path filters](#path-filters) |
 | `shell`       | no      | `ps()` / `psf()` (Windows), `bash()` / `bashf()` (Unix) |
 | `merge`       | no      | `load_merged()` / `discover_config_files()` — yui/shun-style multi-file config loading |
 | `tracing`     | no      | emit `tracing` events from internal operations |
