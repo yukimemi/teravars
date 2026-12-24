@@ -13,7 +13,7 @@ version = "0.8.1"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust-lib"
-rev = "b8eb71f6ed21eb99a48a1b8cf63f4f84b8f607b4"
+rev = "1e4c7c774c5ee64ca1eb34250721803fcd880a8f"
 version = "0.1.0"
 
 [files.".agents/skills/renri/SKILL.md"]
